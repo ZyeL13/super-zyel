@@ -25,7 +25,8 @@ Mau lihat langsung?
 ```bash
 python3 -m evidence_runtime               # demo klaim + gate + receipt
 python3 -m evidence_runtime improve-demo  # demo loop self-improvement
-python3 -m pytest                         # 52 tes
+python3 -m evidence_runtime eval          # jalanin eval suite skill
+python3 -m pytest                         # 60 tes
 ```
 
 Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
@@ -34,7 +35,9 @@ Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
 
 Bisa, tapi dengan aturan yang sama: **harus bawa bukti.**
 
-Super-zyel boleh ngusulin perubahan ke skill-nya sendiri. Tapi usulan itu diperlakukan kayak klaim biasa. Dia harus lampirkan hasil eval sebelum dan sesudah patch. Kalau nggak ada eval, NEEDS_EVIDENCE. Kalau hasilnya malah lebih jelek, REJECTED. Kalau membaik dan semua check lolos, ACCEPTED, tapi tetap belum diterapkan.
+Super-zyel boleh ngusulin perubahan ke skill-nya sendiri. Tapi usulan itu diperlakukan kayak klaim biasa, dan angka eval-nya nggak boleh dia karang sendiri. Setiap skill punya eval suite terdaftar yang hash-nya dikunci di registry. Runner tepercaya di repo ini yang menjalankan suite itu ke konten lama dan konten usulan, kasus per kasus, lalu gate menghitung ulang semuanya, termasuk menilai ulang kedua konten terhadap suite-nya. Laporan eval karangan, suite palsu, atau hasil per kasus yang nggak cocok hitungannya, langsung REJECTED. Kalau nggak ada eval, NEEDS_EVIDENCE. Kalau hasilnya malah lebih jelek, REJECTED. Kalau membaik dan semua check lolos, ACCEPTED, tapi tetap belum diterapkan.
+
+Batas jujurnya: runner ini kode tepercaya di repo yang sama, jadi yang bisa mengubah runner, suite, atau registry memang sudah di dalam batas kepercayaan. Yang tertutup adalah pengusul yang mengarang angka. Yang belum tertutup adalah kualitas suite-nya sendiri, kasus eval yang lemah tetap bisa diakali dengan menulis ke arah tesnya.
 
 Kenapa? Karena skill itu instruksi yang bakal diikuti agent, jadi perlakuannya harus kayak kode. Penerapan terakhir tetap butuh approve manusia secara eksplisit. Nggak ada jalur auto-apply. Agent yang bisa mengubah dirinya sendiri diam-diam itu bukan fitur, itu masalah.
 

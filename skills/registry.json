@@ -6,7 +6,9 @@
       "path": "evidence-first-claims/SKILL.md",
       "sha256": "cd8224ff9c0dcd57c3e7fd038de1766c5ef38e7af7b779d2db297cb02b0f92f0",
       "provenance": "own",
-      "status": "active"
+      "status": "active",
+      "eval_path": "evidence-first-claims/eval.json",
+      "eval_sha256": "f83fe99073a17f2da0820571d487681e87325a5a1baae28f4e4e14fb3a873a41"
     }
   ]
 }

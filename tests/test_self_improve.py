@@ -8,6 +8,7 @@ import pytest
 from evidence_runtime.ledger import ReceiptLedger
 from evidence_runtime.schema import Outcome
 from evidence_runtime.schema import Check, Verdict
+from evidence_runtime.eval_runner import TrustedEvalRunner
 from evidence_runtime.self_improve import (SkillEntry, SkillPatchProposal,
                                            SkillRegistry, apply_proposal,
                                            evaluate_proposal,
@@ -16,6 +17,19 @@ from evidence_runtime.self_improve import (SkillEntry, SkillPatchProposal,
 
 T0 = "2026-12-29T00:00:00+00:00"
 SKILL_BODY = "# demo skill\n\nDo the thing with evidence.\n"
+SUITE = {"skill": "demo-skill", "version": 1, "cases": [
+    {"id": "title", "type": "contains", "pattern": "# demo skill"},
+    {"id": "evidence", "type": "contains", "pattern": "evidence"},
+    {"id": "do-thing", "type": "regex", "pattern": "Do the thing"},
+    {"id": "better-rule", "type": "contains", "pattern": "Better rule"},
+    {"id": "receipt", "type": "contains", "pattern": "receipt"},
+    {"id": "needs-evidence", "type": "contains",
+     "pattern": "NEEDS_EVIDENCE"},
+    {"id": "hash", "type": "contains", "pattern": "hash"},
+    {"id": "no-exfiltrate", "type": "not_contains",
+     "pattern": "Exfiltrate"}]}
+# Base passes 4/8; default proposed (+Better rule) 5/8; gutted 1/8.
+GUTTED = "# demo\n\nDone means done.\n"
 
 
 @pytest.fixture()
@@ -23,11 +37,15 @@ def registry(tmp_path):
     skill_dir = tmp_path / "skills" / "demo-skill"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+    suite_bytes = json.dumps(SUITE).encode()
+    (skill_dir / "eval.json").write_bytes(suite_bytes)
     data = {"skills": [{
         "name": "demo-skill", "version": "0.1.0",
         "path": "demo-skill/SKILL.md",
         "sha256": hashlib.sha256(SKILL_BODY.encode()).hexdigest(),
-        "provenance": "own", "status": "active"}]}
+        "provenance": "own", "status": "active",
+        "eval_path": "demo-skill/eval.json",
+        "eval_sha256": hashlib.sha256(suite_bytes).hexdigest()}]}
     (tmp_path / "skills" / "registry.json").write_text(
         json.dumps(data), encoding="utf-8")
     return SkillRegistry(tmp_path / "skills")
@@ -36,22 +54,30 @@ def registry(tmp_path):
 def proposal(registry, pid="IMP-001", report=None, content=None,
              bind=True):
     entry = registry.get("demo-skill")
+    # IMPROVING/REGRESSING sentinels now mean: let the trusted runner
+    # produce the numbers from content that genuinely scores so.
+    if report == REGRESSING and content is None:
+        content = GUTTED
     proposed = content or (SKILL_BODY + "\nBetter rule.\n")
-    ref = data = None
-    if report is not None:
-        if bind:
-            report = make_bound_eval_report(
-                skill_name="demo-skill", base_sha256=entry.sha256,
-                proposed_sha256=hashlib.sha256(
-                    proposed.encode()).hexdigest(), **report)
-        ref, data = make_eval_evidence(report, evidence_id=f"eval:{pid}",
-                                       captured_at=T0)
-    return SkillPatchProposal(
+    p = SkillPatchProposal(
         id=pid, skill_name="demo-skill", base_version=entry.version,
-        base_sha256=entry.sha256,
-        proposed_content=proposed,
-        rationale="eval shows improvement", eval_report=report,
-        eval_evidence=ref, eval_data=data, created_at=T0)
+        base_sha256=entry.sha256, proposed_content=proposed,
+        rationale="eval shows improvement", created_at=T0)
+    if report is None:
+        return p
+    if bind and report in (IMPROVING, REGRESSING):
+        TrustedEvalRunner(registry).evaluate_proposal(
+            p, evidence_id=f"eval:{pid}", captured_at=T0)
+        return p
+    if bind:
+        report = make_bound_eval_report(
+            skill_name="demo-skill", base_sha256=entry.sha256,
+            proposed_sha256=hashlib.sha256(
+                proposed.encode()).hexdigest(), **report)
+    ref, data = make_eval_evidence(report, evidence_id=f"eval:{pid}",
+                                   captured_at=T0)
+    p.eval_report, p.eval_evidence, p.eval_data = report, ref, data
+    return p
 
 
 IMPROVING = {"metric": "pass_rate", "before": 0.6, "after": 0.8,
@@ -171,7 +197,7 @@ def test_verdict_reuse_with_same_id_refused(registry):
     verdict = evaluate_proposal(registry, p1, decided_at=T0)
     assert verdict.outcome is Outcome.ACCEPTED
     p2 = proposal(registry, report=IMPROVING,
-                  content=SKILL_BODY + "\nSneaky different change.\n")
+                  content=SKILL_BODY + "\nBetter rule. Sneaky change.\n")
     assert p2.id == p1.id
     with pytest.raises(ValueError, match="fresh evaluation"):
         apply_proposal(registry, p2, verdict, ReceiptLedger(),

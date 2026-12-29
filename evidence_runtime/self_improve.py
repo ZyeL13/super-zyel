@@ -19,6 +19,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from .eval_runner import (RUNNER_ID, RUNNER_VERSION, EvalSuiteError,
+                          parse_suite, pass_rates, score_suite)
 from .gate import DEFAULT_CLAIM_TYPES, evaluate
 from .ledger import ReceiptLedger
 from .schema import (Action, Check, Claim, EvidenceRef, Outcome, Receipt,
@@ -37,11 +39,17 @@ class SkillEntry:
     sha256: str              # of the SKILL.md bytes
     provenance: str = "own"  # own | curated | external
     status: str = "active"
+    eval_path: str | None = None    # relative to skills root
+    eval_sha256: str | None = None  # hash pin of the eval suite
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "version": self.version,
+        data = {"name": self.name, "version": self.version,
                 "path": self.path, "sha256": self.sha256,
                 "provenance": self.provenance, "status": self.status}
+        if self.eval_path is not None:
+            data["eval_path"] = self.eval_path
+            data["eval_sha256"] = self.eval_sha256
+        return data
 
 
 class SkillRegistry:
@@ -66,8 +74,10 @@ class SkillRegistry:
         return self.root / "registry.json"
 
     def _guarded_path(self, entry: SkillEntry) -> Path:
-        """Resolve entry.path inside the root or raise ValueError."""
-        raw = entry.path
+        return self._guarded_rel_path(entry.path)
+
+    def _guarded_rel_path(self, raw) -> Path:
+        """Resolve a registry-relative path inside the root or raise."""
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError(f"skill path must be a non-empty string: "
                              f"{raw!r}")
@@ -112,8 +122,19 @@ class SkillRegistry:
                 raise ValueError(
                     f"duplicate skill path in registry: {entry.path} "
                     f"({seen_paths[resolved]} and {entry.name})")
-            entries[entry.name] = entry
             seen_paths[resolved] = entry.name
+            if (entry.eval_path is None) != (entry.eval_sha256 is None):
+                raise ValueError(
+                    f"eval_path and eval_sha256 must come together: "
+                    f"{entry.name}")
+            if entry.eval_path is not None:
+                eval_resolved = self._guarded_rel_path(
+                    entry.eval_path).resolve()
+                if eval_resolved in seen_paths:
+                    raise ValueError(
+                        f"duplicate registry path: {entry.eval_path}")
+                seen_paths[eval_resolved] = entry.name
+            entries[entry.name] = entry
         self.entries = entries
 
     def save(self) -> None:
@@ -131,6 +152,11 @@ class SkillRegistry:
     def skill_bytes(self, entry: SkillEntry) -> bytes:
         return self._guarded_path(entry).read_bytes()
 
+    def eval_suite_bytes(self, entry: SkillEntry) -> bytes:
+        if not entry.eval_path:
+            raise ValueError(f"no eval suite registered: {entry.name}")
+        return self._guarded_rel_path(entry.eval_path).read_bytes()
+
     def verify_entry(self, entry: SkillEntry) -> str | None:
         """None if the file matches its registered hash, else the error."""
         try:
@@ -142,6 +168,16 @@ class SkillRegistry:
         if sha256_hex(path.read_bytes()) != entry.sha256:
             return (f"skill file hash does not match registry "
                     f"(tampered or unregistered edit): {entry.name}")
+        if entry.eval_path is not None:
+            try:
+                suite_path = self._guarded_rel_path(entry.eval_path)
+            except ValueError as exc:
+                return str(exc)
+            if not suite_path.is_file():
+                return f"eval suite missing: {entry.eval_path}"
+            if sha256_hex(suite_path.read_bytes()) != entry.eval_sha256:
+                return ("eval suite hash does not match registry "
+                        f"(tampered or unregistered edit): {entry.name}")
         return None
 
     def verify(self) -> list[str]:
@@ -165,14 +201,27 @@ def make_eval_evidence(eval_report: dict, *, evidence_id: str,
 def make_bound_eval_report(*, skill_name: str, base_sha256: str,
                            proposed_sha256: str, metric: str,
                            before: float, after: float,
-                           higher_is_better: bool, n: int) -> dict:
+                           higher_is_better: bool, n: int,
+                           runner: str | None = None,
+                           runner_version: str | None = None,
+                           suite_sha256: str | None = None,
+                           results: list | None = None) -> dict:
     """An eval report committed to exactly one patch: this skill,
     this base, this proposed content. An eval that does not name
-    what it evaluated proves nothing about a different patch."""
-    return {"skill_name": skill_name, "base_sha256": base_sha256,
-            "proposed_sha256": proposed_sha256, "metric": metric,
-            "before": before, "after": after,
-            "higher_is_better": higher_is_better, "n": n}
+    what it evaluated proves nothing about a different patch.
+    Runner-produced reports also carry runner id/version, the
+    registered suite hash, and per-case results; the gate requires
+    those and recomputes everything from them."""
+    report = {"skill_name": skill_name, "base_sha256": base_sha256,
+              "proposed_sha256": proposed_sha256, "metric": metric,
+              "before": before, "after": after,
+              "higher_is_better": higher_is_better, "n": n}
+    if runner is not None:
+        report.update({"runner": runner,
+                       "runner_version": runner_version,
+                       "suite_sha256": suite_sha256,
+                       "results": results})
+    return report
 
 
 @dataclass
@@ -209,7 +258,66 @@ class SkillPatchProposal:
             evidence=evidence, created_at=self.created_at)
 
 
-def _eval_check(proposal: SkillPatchProposal) -> Check:
+def _runner_error(registry, entry, proposal, report) -> str | None:
+    """Verify the report is runner-produced against the registered
+    suite, and recompute everything: metric from per-case results,
+    and per-case results by re-scoring base + proposed content
+    against the suite itself. Invented numbers, a fake suite hash,
+    or fabricated results therefore fail here, not just look odd."""
+    if entry is None or registry is None:
+        return "no registered skill to verify the eval suite against"
+    if not entry.eval_path or not entry.eval_sha256:
+        return f"skill {entry.name} has no registered eval suite"
+    if report.get("runner") != RUNNER_ID or \
+            report.get("runner_version") != RUNNER_VERSION:
+        return ("eval report was not produced by the trusted runner "
+                f"({RUNNER_ID} v{RUNNER_VERSION})")
+    if report.get("suite_sha256") != entry.eval_sha256:
+        return ("eval suite hash does not match the registered suite "
+                "for this skill")
+    if report.get("metric") != "pass_rate" or \
+            report.get("higher_is_better") is not True:
+        return "runner metric must be pass_rate, higher_is_better"
+    results = report.get("results")
+    if not isinstance(results, list) or not results:
+        return "eval report has no per-case results"
+    ids = []
+    for r in results:
+        if not isinstance(r, dict) or set(r) != {"id", "before", "after"} \
+                or not isinstance(r["id"], str) \
+                or type(r["before"]) is not bool \
+                or type(r["after"]) is not bool:
+            return "per-case results malformed"
+        ids.append(r["id"])
+    if len(set(ids)) != len(ids):
+        return "duplicate eval case ids in results"
+    try:
+        suite_bytes = registry.eval_suite_bytes(entry)
+    except (ValueError, OSError) as exc:
+        return f"registered eval suite unreadable: {exc}"
+    if sha256_hex(suite_bytes) != entry.eval_sha256:
+        return "registered eval suite hash mismatch (tampered suite)"
+    try:
+        suite = parse_suite(suite_bytes)
+    except EvalSuiteError as exc:
+        return f"registered eval suite invalid: {exc}"
+    if ids != [c["id"] for c in suite["cases"]]:
+        return "per-case results do not match the registered suite cases"
+    before, after, n = pass_rates(results)
+    if report.get("n") != n or report.get("before") != before \
+            or report.get("after") != after:
+        return ("reported before/after/n do not recompute from "
+                "per-case results")
+    base = registry.skill_bytes(entry).decode("utf-8")
+    rescored = score_suite(suite, base, proposal.proposed_content)
+    if rescored != results:
+        return ("per-case results do not match re-scoring base and "
+                "proposed content against the registered suite")
+    return None
+
+
+def _eval_check(proposal: SkillPatchProposal, registry=None,
+                entry=None) -> Check:
     # The report that counts is the one inside the hashed evidence
     # bytes, never the caller-supplied dict: a proposal may not claim
     # improvement in eval_report while hashing a different report as
@@ -274,6 +382,9 @@ def _eval_check(proposal: SkillPatchProposal) -> Check:
         return Check("eval:improvement", "fail",
                      f"eval sample size n={n} proves nothing "
                      f"(minimum {MIN_EVAL_N})")
+    runner_err = _runner_error(registry, entry, proposal, report)
+    if runner_err:
+        return Check("eval:improvement", "fail", runner_err)
     improved = after > before if higher else after < before
     if not improved:
         return Check("eval:improvement", "fail",
@@ -327,7 +438,7 @@ def evaluate_proposal(registry: SkillRegistry,
         else:
             checks.append(Check("skill:change", "pass",
                                 "proposed content differs from base"))
-    checks.append(_eval_check(proposal))
+    checks.append(_eval_check(proposal, registry, entry))
 
     claim = proposal.to_claim()
     evidence_data = {}

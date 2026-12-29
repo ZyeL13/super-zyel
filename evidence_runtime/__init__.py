@@ -3,6 +3,7 @@ fail-closed gate, and leave a hash-chained receipt. No LLM verdicts."""
 from .adapters import (BudgetPolicyEnforcer, EvidenceProducer,
                        MarketSnapshotProducer, PolicyEnforcer,
                        StaticEvidenceProducer)
+from .eval_runner import EvalSuiteError, TrustedEvalRunner
 from .gate import evaluate
 from .ledger import ReceiptLedger
 from .schema import (Action, Check, Claim, Dispute, EvidenceRef, Objection,
@@ -13,11 +14,11 @@ from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
 from .witness_adapter import WitnessGateAdapter, witness_check
 
 __version__ = "0.1.0"
-__all__ = ["Action", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute",
+__all__ = ["Action", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError",
            "EvidenceProducer", "EvidenceRef", "MarketSnapshotProducer",
            "Objection", "Outcome", "PolicyEnforcer", "Receipt",
            "ReceiptLedger", "SkillEntry", "SkillPatchProposal",
-           "SkillRegistry", "StaticEvidenceProducer", "Verdict",
+           "SkillRegistry", "StaticEvidenceProducer", "TrustedEvalRunner", "Verdict",
            "WitnessGateAdapter", "apply_proposal", "evaluate",
            "evaluate_proposal", "make_bound_eval_report",
            "make_eval_evidence", "witness_check"]

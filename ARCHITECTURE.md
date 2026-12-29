@@ -34,11 +34,18 @@ concrete experiment that needs one.
 
 Learning new capability without retraining from zero, without forgetting
 what already works. Present in miniature: the self-improvement loop
-(`evidence_runtime/self_improve.py`). A proposed skill patch is a claim;
-before/after eval evidence decides; regression is rejected; nothing
-applies without explicit human approval; every accepted change leaves a
-hash-chained receipt. What is missing: automatic weakness detection,
-eval suites per skill, and any learning that is not a discrete,
+(`evidence_runtime/self_improve.py`) with a trusted eval runner
+(`evidence_runtime/eval_runner.py`). A proposed skill patch is a claim;
+the numbers are produced by executing the skill's hash-registered eval
+suite against base and proposed content, never reported by the
+proposer, and the gate recomputes the metric from per-case results and
+re-scores both contents against the suite. Regression is rejected;
+nothing applies without explicit human approval; every accepted change
+leaves a hash-chained receipt. Trust boundary, plainly: the runner is
+trusted code in this repo, so modifying runner/suite/registry is
+inside the boundary; suite quality is not guaranteed by any of this.
+What is missing: automatic weakness detection, richer evals than
+deterministic text checks, and any learning that is not a discrete,
 human-approved patch.
 
 ### 4. Reasoning & planning — ABSENT (rented, gated)

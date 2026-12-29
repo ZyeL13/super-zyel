@@ -19,8 +19,12 @@ A skill change is a claim, judged by the same fail-closed gate as any
 other claim (see `evidence_runtime/self_improve.py`):
 
 1. Agent proposes a patch with a rationale.
-2. Evidence is an eval report: metric before vs after, with sample
-   size, hashed as an `EvidenceRef`.
+2. Evidence is an eval report produced by the trusted runner
+   (`evidence_runtime/eval_runner.py`) executing the skill's
+   hash-registered `eval.json` suite against base and proposed
+   content, per-case results included, hashed as an `EvidenceRef`.
+   The proposer never supplies the numbers; the gate recomputes
+   them and re-scores both contents against the suite.
 3. Missing eval → `NEEDS_EVIDENCE`. Regression, base-hash drift, or
    tampered evidence → `REJECTED`.
 4. Improvement + all checks pass → `ACCEPTED`, but applying still

@@ -20,10 +20,9 @@ from .adapters import BudgetPolicyEnforcer, StaticEvidenceProducer
 from .gate import evaluate
 from .ledger import ReceiptLedger
 from .schema import Action, Claim, Dispute, Outcome
+from .eval_runner import TrustedEvalRunner
 from .self_improve import (SkillPatchProposal, SkillRegistry,
-                           apply_proposal, evaluate_proposal,
-                           make_bound_eval_report, make_eval_evidence)
-from .schema import sha256_hex
+                           apply_proposal, evaluate_proposal)
 from .witness_adapter import WitnessGateAdapter
 
 T0 = "2026-12-29T00:00:00+00:00"  # fixed demo clock: reproducible hashes
@@ -114,50 +113,50 @@ def run_improve_demo(out=print) -> int:
         assert entry is not None and not registry.verify()
         base = registry.skill_bytes(entry).decode("utf-8")
         proposed = base + ("\n- Attach the eval report before claiming "
-                           "an improvement; a patch without eval "
-                           "evidence is NEEDS_EVIDENCE.\n")
+                           "an improvement; applying a patch requires "
+                           "explicit human approval.\n")
+        gutted = "# Evidence-first claims\n\nDone means done.\n"
+        runner = TrustedEvalRunner(registry)
         ledger = ReceiptLedger()
 
-        def proposal(pid: str, report: dict | None) -> SkillPatchProposal:
-            ref = data = None
-            if report is not None:
-                report = make_bound_eval_report(
-                    skill_name=entry.name, base_sha256=entry.sha256,
-                    proposed_sha256=sha256_hex(proposed), **report)
-                ref, data = make_eval_evidence(
-                    report, evidence_id=f"eval:{pid}", captured_at=T0)
-            return SkillPatchProposal(
+        def proposal(pid: str, content: str | None,
+                     run_eval: bool = True) -> SkillPatchProposal:
+            # Numbers come from the trusted runner executing the
+            # registered suite, never from the proposer.
+            p = SkillPatchProposal(
                 id=pid, skill_name=entry.name,
                 base_version=entry.version, base_sha256=entry.sha256,
-                proposed_content=proposed,
+                proposed_content=content or proposed,
                 rationale="claims filed with eval evidence attached",
-                diff_summary="add eval-evidence rule",
-                eval_report=report, eval_evidence=ref, eval_data=data,
-                created_at=T0)
+                diff_summary="add eval-evidence rule", created_at=T0)
+            if run_eval:
+                runner.evaluate_proposal(
+                    p, evidence_id=f"eval:{pid}", captured_at=T0)
+            return p
 
         # 1) No eval evidence -> NEEDS_EVIDENCE, never ACCEPTED.
-        p1 = proposal("IMP-001", None)
+        p1 = proposal("IMP-001", None, run_eval=False)
         v1 = evaluate_proposal(registry, p1, decided_at=T0)
         out(f"[1] proposal {p1.id} without eval: {v1.outcome.value}")
         assert v1.outcome is Outcome.NEEDS_EVIDENCE
 
         # 2) Eval regression -> REJECTED.
-        p2 = proposal("IMP-002", {"metric": "claims_accepted_rate",
-                                  "before": 0.80, "after": 0.62,
-                                  "higher_is_better": True, "n": 50})
+        p2 = proposal("IMP-002", gutted)
         v2 = evaluate_proposal(registry, p2, decided_at=T0)
-        out(f"[2] proposal {p2.id} with regression "
-            f"(0.80 -> 0.62): {v2.outcome.value}")
+        out(f"[2] proposal {p2.id} gutted skill, runner eval "
+            f"({p2.eval_report['before']:.2f} -> "
+            f"{p2.eval_report['after']:.2f}, "
+            f"n={p2.eval_report['n']}): {v2.outcome.value}")
         assert v2.outcome is Outcome.REJECTED
 
         # 3) Improvement -> ACCEPTED, but apply without human
         #    approval is refused. No auto-apply path exists.
-        p3 = proposal("IMP-003", {"metric": "claims_accepted_rate",
-                                  "before": 0.62, "after": 0.80,
-                                  "higher_is_better": True, "n": 50})
+        p3 = proposal("IMP-003", proposed)
         v3 = evaluate_proposal(registry, p3, decided_at=T0)
-        out(f"[3] proposal {p3.id} with improvement "
-            f"(0.62 -> 0.80): {v3.outcome.value}")
+        out(f"[3] proposal {p3.id} with runner-proven improvement "
+            f"({p3.eval_report['before']:.2f} -> "
+            f"{p3.eval_report['after']:.2f}, "
+            f"n={p3.eval_report['n']}): {v3.outcome.value}")
         assert v3.outcome is Outcome.ACCEPTED
         try:
             apply_proposal(registry, p3, v3, ledger, recorded_at=T0)
@@ -179,13 +178,33 @@ def run_improve_demo(out=print) -> int:
         return 0 if ledger.verify_chain() and not registry.verify() else 1
 
 
+def run_eval(out=print) -> int:
+    """Run the registered suite against the current skill content."""
+    skills = Path(__file__).resolve().parent.parent / "skills"
+    registry = SkillRegistry(skills)
+    runner = TrustedEvalRunner(registry)
+    rc = 0
+    for entry in registry.entries.values():
+        base = registry.skill_bytes(entry).decode("utf-8")
+        fields = runner.run(entry, base, base)
+        out(f"{entry.name} v{entry.version}: pass_rate "
+            f"{fields['before']:.2f} (n={fields['n']}, "
+            f"suite {fields['suite_sha256'][:12]}..., "
+            f"runner {fields['runner']} v{fields['runner_version']})")
+        for r in fields["results"]:
+            out(f"    {'PASS' if r['before'] else 'FAIL'} {r['id']}")
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] == "demo":
         return run_demo()
     if argv[0] == "improve-demo":
         return run_improve_demo()
-    print("usage: python3 -m evidence_runtime [demo|improve-demo]",
+    if argv[0] == "eval":
+        return run_eval()
+    print("usage: python3 -m evidence_runtime [demo|improve-demo|eval]",
           file=sys.stderr)
     return 2
 

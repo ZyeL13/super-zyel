@@ -2,9 +2,9 @@
   "skills": [
     {
       "name": "evidence-first-claims",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "path": "evidence-first-claims/SKILL.md",
-      "sha256": "cd8224ff9c0dcd57c3e7fd038de1766c5ef38e7af7b779d2db297cb02b0f92f0",
+      "sha256": "8fbc26ecdadc6e56e57db80e90e141affa0bee881862eb6230e9abbccae61eec",
       "provenance": "own",
       "status": "active",
       "eval_path": "evidence-first-claims/eval.json",

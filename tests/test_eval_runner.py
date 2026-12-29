@@ -152,7 +152,8 @@ def test_suite_path_traversal_and_symlink_refused(registry, tmp_path):
 
 
 def test_real_skill_suite_scores(registry):
-    # The shipped suite: current content 10/12, gutted far lower.
+    # The shipped suite: current content 12/12 (v0.1.1, IMP-REAL-001
+    # applied through the loop itself), gutted far lower.
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent / "skills"
     reg = SkillRegistry(root)
@@ -161,6 +162,6 @@ def test_real_skill_suite_scores(registry):
     base = reg.skill_bytes(entry).decode()
     runner = TrustedEvalRunner(reg)
     fields = runner.run(entry, base, base)
-    assert fields["n"] >= 8 and fields["before"] == 10 / 12
+    assert fields["n"] >= 8 and fields["before"] == 1.0
     gutted = runner.run(entry, base, "# x\nDone.\n")
     assert gutted["after"] < fields["before"]

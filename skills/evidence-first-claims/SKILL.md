@@ -35,3 +35,11 @@ not `ACCEPTED` — no receipt, no claim.
   done". Collect the evidence or report `NEEDS_EVIDENCE`.
 - If a check fails, report the failure plainly with the check name
   and detail. Do not retry silently until it passes.
+
+## Improving this skill itself
+
+- A skill patch is a claim too. It needs an eval report produced by
+  the trusted eval runner against the registered suite, bound to the
+  base and proposed content hashes. Self-reported numbers do not count.
+- A patch applies only with explicit human approval, after the gate
+  accepts the eval evidence. Never auto-apply a skill change.

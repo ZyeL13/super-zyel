@@ -136,3 +136,36 @@ def test_unknown_skill_and_identical_content_rejected(registry):
     p2.base_sha256 = entry.sha256
     assert evaluate_proposal(registry, p2,
                              decided_at=T0).outcome is Outcome.REJECTED
+
+
+def test_eval_report_must_match_hashed_evidence(registry):
+    # Caller claims improvement in the dict, but the hashed evidence
+    # is a regressing report. The hashed report is the only one that
+    # counts, so this must not be ACCEPTED.
+    p = proposal(registry, report=REGRESSING)
+    p.eval_report = IMPROVING
+    verdict = evaluate_proposal(registry, p, decided_at=T0)
+    assert verdict.outcome is Outcome.REJECTED
+
+
+def test_tiny_eval_sample_rejected(registry):
+    tiny = dict(IMPROVING, n=1)
+    verdict = evaluate_proposal(
+        registry, proposal(registry, report=tiny), decided_at=T0)
+    assert verdict.outcome is Outcome.REJECTED
+
+
+def test_verdict_reuse_with_same_id_refused(registry):
+    # An ACCEPTED verdict for one proposal cannot apply a different
+    # proposal that merely reuses the same id.
+    p1 = proposal(registry, report=IMPROVING)
+    verdict = evaluate_proposal(registry, p1, decided_at=T0)
+    assert verdict.outcome is Outcome.ACCEPTED
+    p2 = proposal(registry, report=IMPROVING,
+                  content=SKILL_BODY + "\nSneaky different change.\n")
+    assert p2.id == p1.id
+    with pytest.raises(ValueError, match="claim_hash"):
+        apply_proposal(registry, p2, verdict, ReceiptLedger(),
+                       human_approved=True, recorded_at=T0)
+    assert registry.get("demo-skill").version == "0.1.0"
+    assert registry.verify() == []

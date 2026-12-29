@@ -24,6 +24,7 @@ from .schema import (Action, Check, Claim, EvidenceRef, Outcome, Receipt,
 
 CLAIM_TYPE = "skill_improvement"
 EVAL_KIND = "eval_report"
+MIN_EVAL_N = 5  # an eval on fewer samples proves nothing
 
 
 @dataclass
@@ -132,10 +133,32 @@ class SkillPatchProposal:
 
 
 def _eval_check(proposal: SkillPatchProposal) -> Check:
-    report = proposal.eval_report
-    if report is None:
+    # The report that counts is the one inside the hashed evidence
+    # bytes, never the caller-supplied dict: a proposal may not claim
+    # improvement in eval_report while hashing a different report as
+    # its evidence. Parse eval_data, verify it against the EvidenceRef
+    # commitment, and require any attached dict to match it exactly.
+    if proposal.eval_evidence is None or proposal.eval_data is None:
         return Check("eval:improvement", "missing",
-                     "no eval report attached")
+                     "no eval evidence attached")
+    if sha256_hex(proposal.eval_data) != proposal.eval_evidence.sha256:
+        return Check("eval:improvement", "fail",
+                     "eval evidence bytes do not match their hash "
+                     "commitment")
+    try:
+        report = json.loads(proposal.eval_data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return Check("eval:improvement", "fail",
+                     "eval evidence is not valid JSON")
+    if not isinstance(report, dict) or (
+            canonical(report).encode("utf-8") != proposal.eval_data):
+        return Check("eval:improvement", "fail",
+                     "eval evidence is not the canonical eval report")
+    if proposal.eval_report is not None and proposal.eval_report != report:
+        return Check("eval:improvement", "fail",
+                     "eval_report does not match the hashed eval "
+                     "evidence; the hashed report is the only one "
+                     "that counts")
     try:
         before = float(report["before"])
         after = float(report["after"])
@@ -146,9 +169,10 @@ def _eval_check(proposal: SkillPatchProposal) -> Check:
         return Check("eval:improvement", "fail",
                      "eval report malformed: needs metric, before, "
                      "after, higher_is_better, n")
-    if n < 1:
+    if n < MIN_EVAL_N:
         return Check("eval:improvement", "fail",
-                     f"eval sample size n={n} proves nothing")
+                     f"eval sample size n={n} proves nothing "
+                     f"(minimum {MIN_EVAL_N})")
     improved = after > before if higher else after < before
     if not improved:
         return Check("eval:improvement", "fail",
@@ -234,6 +258,11 @@ def apply_proposal(registry: SkillRegistry,
             "approval is required")
     if verdict.claim_id != proposal.id:
         raise ValueError("verdict does not belong to this proposal")
+    if verdict.claim_hash != proposal.to_claim().claim_hash():
+        raise ValueError(
+            "verdict claim_hash does not match this proposal; a "
+            "verdict for a different proposal with the same id "
+            "cannot be reused")
     if verdict.outcome is not Outcome.ACCEPTED:
         raise PermissionError(
             f"cannot apply a {verdict.outcome.value} proposal")

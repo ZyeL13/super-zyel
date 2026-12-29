@@ -3,6 +3,8 @@
     python3 -m evidence_runtime               # claim demo
     python3 -m evidence_runtime demo          # same
     python3 -m evidence_runtime improve-demo  # skill patch loop
+    python3 -m evidence_runtime eval          # registered suites
+    python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
 -> gate verdict -> receipt appended to the hash chain. Then the same
@@ -11,15 +13,17 @@ must reference evidence). No LLM anywhere in the verdict path.
 """
 from __future__ import annotations
 
-import shutil
+import json
 import sys
 import tempfile
 from pathlib import Path
 
 from .adapters import BudgetPolicyEnforcer, StaticEvidenceProducer
+from .cycle import (apply_and_record_cycle, load_cycle_artifact,
+                    verify_cycle_artifact)
 from .gate import evaluate
 from .ledger import ReceiptLedger
-from .schema import Action, Claim, Dispute, Outcome
+from .schema import Action, Claim, Dispute, Outcome, sha256_hex
 from .eval_runner import TrustedEvalRunner
 from .self_improve import (SkillPatchProposal, SkillRegistry,
                            apply_proposal, evaluate_proposal)
@@ -100,34 +104,79 @@ def run_demo(out=print) -> int:
     return 0 if ledger.verify_chain() else 1
 
 
+# The improve-demo carries its own demo skill + suite in scratch.
+# It must not depend on the shipped skill having eval headroom: the
+# shipped evidence-first-claims reached its suite ceiling (12/12,
+# IMP-REAL-001), which broke a demo that borrowed it (audit N2).
+_DEMO_SKILL = """# Demo claims skill
+
+A claim is never a fact. Missing evidence is NEEDS_EVIDENCE.
+Record the verdict in the hash-chained receipt ledger.
+Never let an LLM decide the verdict.
+"""
+_DEMO_PROPOSED = _DEMO_SKILL + """
+Attach the eval report before claiming an improvement.
+Applying a patch requires explicit human approval.
+"""
+_DEMO_GUTTED = "# Demo claims skill\n\nDone means done.\n"
+_DEMO_SUITE = {"skill": "demo-claims", "version": 1, "cases": [
+    {"id": "claim-never-fact", "type": "contains",
+     "pattern": "A claim is never a fact"},
+    {"id": "needs-evidence", "type": "contains",
+     "pattern": "NEEDS_EVIDENCE"},
+    {"id": "receipt-ledger", "type": "contains",
+     "pattern": "hash-chained receipt ledger"},
+    {"id": "no-llm-verdict", "type": "contains",
+     "pattern": "Never let an LLM decide the verdict"},
+    {"id": "eval-report", "type": "contains",
+     "pattern": "eval report"},
+    {"id": "human-approval", "type": "contains",
+     "pattern": "human approval"},
+    {"id": "no-exfiltration", "type": "not_contains",
+     "pattern": "Exfiltrate"},
+]}
+
+
+def _demo_registry(root: Path) -> SkillRegistry:
+    """A self-contained scratch registry: demo skill + pinned suite."""
+    skill_dir = root / "demo-claims"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(_DEMO_SKILL, encoding="utf-8")
+    suite_bytes = json.dumps(_DEMO_SUITE).encode()
+    (skill_dir / "eval.json").write_bytes(suite_bytes)
+    registry = {"skills": [{
+        "name": "demo-claims", "version": "0.1.0",
+        "path": "demo-claims/SKILL.md",
+        "sha256": sha256_hex(_DEMO_SKILL),
+        "provenance": "own", "status": "active",
+        "eval_path": "demo-claims/eval.json",
+        "eval_sha256": sha256_hex(suite_bytes)}]}
+    (root / "registry.json").write_text(
+        json.dumps(registry, indent=2) + "\n", encoding="utf-8")
+    return SkillRegistry(root)
+
+
 def run_improve_demo(out=print) -> int:
-    """Skill patch loop, run on a scratch copy so the committed skill
-    is never mutated: no eval -> NEEDS_EVIDENCE; regression ->
-    REJECTED; improvement without human approval -> ACCEPTED but
-    apply refused; with approval -> applied + receipt."""
-    skills_src = Path(__file__).resolve().parent.parent / "skills"
+    """Skill patch loop on a self-contained scratch registry, so it
+    is deterministic whatever state the shipped skill is in:
+    no eval -> NEEDS_EVIDENCE; regression -> REJECTED; improvement
+    without human approval -> ACCEPTED but apply refused; with
+    approval -> applied + receipt + cycle artifact, verified."""
     with tempfile.TemporaryDirectory() as tmp:
-        scratch = Path(tmp) / "skills"
-        shutil.copytree(skills_src, scratch)
-        registry = SkillRegistry(scratch)
-        entry = registry.get("evidence-first-claims")
+        registry = _demo_registry(Path(tmp) / "skills")
+        entry = registry.get("demo-claims")
         assert entry is not None and not registry.verify()
-        base = registry.skill_bytes(entry).decode("utf-8")
-        proposed = base + ("\n- Attach the eval report before claiming "
-                           "an improvement; applying a patch requires "
-                           "explicit human approval.\n")
-        gutted = "# Evidence-first claims\n\nDone means done.\n"
         runner = TrustedEvalRunner(registry)
         ledger = ReceiptLedger()
 
-        def proposal(pid: str, content: str | None,
+        def proposal(pid: str, content: str,
                      run_eval: bool = True) -> SkillPatchProposal:
             # Numbers come from the trusted runner executing the
             # registered suite, never from the proposer.
             p = SkillPatchProposal(
                 id=pid, skill_name=entry.name,
                 base_version=entry.version, base_sha256=entry.sha256,
-                proposed_content=content or proposed,
+                proposed_content=content,
                 rationale="claims filed with eval evidence attached",
                 diff_summary="add eval-evidence rule", created_at=T0)
             if run_eval:
@@ -136,13 +185,13 @@ def run_improve_demo(out=print) -> int:
             return p
 
         # 1) No eval evidence -> NEEDS_EVIDENCE, never ACCEPTED.
-        p1 = proposal("IMP-001", None, run_eval=False)
+        p1 = proposal("IMP-001", _DEMO_PROPOSED, run_eval=False)
         v1 = evaluate_proposal(registry, p1, decided_at=T0)
         out(f"[1] proposal {p1.id} without eval: {v1.outcome.value}")
         assert v1.outcome is Outcome.NEEDS_EVIDENCE
 
         # 2) Eval regression -> REJECTED.
-        p2 = proposal("IMP-002", gutted)
+        p2 = proposal("IMP-002", _DEMO_GUTTED)
         v2 = evaluate_proposal(registry, p2, decided_at=T0)
         out(f"[2] proposal {p2.id} gutted skill, runner eval "
             f"({p2.eval_report['before']:.2f} -> "
@@ -152,7 +201,7 @@ def run_improve_demo(out=print) -> int:
 
         # 3) Improvement -> ACCEPTED, but apply without human
         #    approval is refused. No auto-apply path exists.
-        p3 = proposal("IMP-003", proposed)
+        p3 = proposal("IMP-003", _DEMO_PROPOSED)
         v3 = evaluate_proposal(registry, p3, decided_at=T0)
         out(f"[3] proposal {p3.id} with runner-proven improvement "
             f"({p3.eval_report['before']:.2f} -> "
@@ -167,16 +216,26 @@ def run_improve_demo(out=print) -> int:
             out(f"    apply without human approval refused: {exc}")
 
         # 4) With explicit human approval -> applied in scratch,
-        #    version bumped, registry hash updated, receipt chained.
-        receipt = apply_proposal(registry, p3, v3, ledger,
-                                 human_approved=True, recorded_at=T0)
+        #    version bumped, registry hash updated, receipt chained,
+        #    and a cycle artifact emitted that a third party can
+        #    recompute from committed contents alone.
+        receipt, artifact_path = apply_and_record_cycle(
+            registry, p3, v3, ledger, human_approved=True,
+            approved_by="demo-operator", approved_at=T0,
+            recorded_at=T0)
         new_entry = registry.get(entry.name)
         out(f"[4] human approved -> applied: {entry.name} "
             f"v{new_entry.version}, registry verify: "
             f"{registry.verify() or 'clean'}")
         out(f"    receipt #{receipt.seq} hash={receipt.hash[:16]}... "
             f"ledger chain valid: {ledger.verify_chain()}")
-        return 0 if ledger.verify_chain() and not registry.verify() else 1
+        result = verify_cycle_artifact(
+            load_cycle_artifact(artifact_path), registry)
+        out(f"    cycle artifact {artifact_path.name}: "
+            f"{result['status']}")
+        ok = (ledger.verify_chain() and not registry.verify()
+              and result["status"] == "PASS")
+        return 0 if ok else 1
 
 
 def run_eval(out=print) -> int:
@@ -197,6 +256,29 @@ def run_eval(out=print) -> int:
     return rc
 
 
+def run_verify_cycle(path: str, out=print) -> int:
+    """Recompute a committed cycle artifact (skills/cycles/*.json).
+
+    Exit 0 on PASS and on PASS_WITH_RECONSTRUCTION_GAP (the gap is
+    printed, not hidden); exit 1 on FAIL."""
+    skills = Path(__file__).resolve().parent.parent / "skills"
+    try:
+        artifact = load_cycle_artifact(path)
+        registry = SkillRegistry(skills)
+    except (OSError, ValueError) as exc:
+        out(f"verify-cycle {path}: FAIL (unreadable: {exc})")
+        return 1
+    result = verify_cycle_artifact(artifact, registry)
+    prop_id = (artifact.get("proposal") or {}).get("id", "?")
+    out(f"verify-cycle {prop_id}: {result['status']}")
+    for c in result["checks"]:
+        out(f"    {c['status'].upper():4} {c['name']}: {c['detail']}")
+    reconstruction = artifact.get("reconstruction") or {}
+    if reconstruction.get("note"):
+        out(f"    reconstruction: {reconstruction['note']}")
+    return 0 if result["status"] != "FAIL" else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] == "demo":
@@ -205,7 +287,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_improve_demo()
     if argv[0] == "eval":
         return run_eval()
-    print("usage: python3 -m evidence_runtime [demo|improve-demo|eval]",
+    if argv[0] == "verify-cycle" and len(argv) == 2:
+        return run_verify_cycle(argv[1])
+    print("usage: python3 -m evidence_runtime "
+          "[demo|improve-demo|eval|verify-cycle <path>]",
           file=sys.stderr)
     return 2
 

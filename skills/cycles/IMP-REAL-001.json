@@ -1,0 +1,179 @@
+{
+  "format": "super-zyel/cycle-artifact",
+  "version": 1,
+  "proposal": {
+    "id": "IMP-REAL-001",
+    "skill_name": "evidence-first-claims",
+    "base_version": "0.1.0",
+    "base_sha256": "cd8224ff9c0dcd57c3e7fd038de1766c5ef38e7af7b779d2db297cb02b0f92f0",
+    "base_content": "---\nname: evidence-first-claims\ndescription: File an agent claim so it can pass the super-zyel fail-closed gate. Use whenever reporting work as done, fixed, shipped, or tests passing.\nversion: 0.1.0\n---\n\n# Evidence-first claims\n\nA claim is never a fact. \"Done\" without evidence is `NEEDS_EVIDENCE`,\nnot `ACCEPTED` — no receipt, no claim.\n\n## Procedure\n\n1. State the claim in one sentence, with a claim type the gate knows\n   (`tests_pass`, `bug_fixed`, `shipped`, `action_done`).\n2. Declare the evidence kinds the claim requires *before* collecting\n   them (e.g. `commit`, `test_report`). A claim that declares no\n   required evidence cannot be verified and will not be accepted.\n3. Attach evidence as hashed references, not prose: each item carries\n   its source, sha256, and size, so altered evidence is detected\n   instead of silently trusted.\n4. Run the gate. Exactly three verdicts exist: `ACCEPTED`,\n   `REJECTED`, `NEEDS_EVIDENCE`. Missing or unverifiable evidence is\n   `NEEDS_EVIDENCE`; contradicted or tampered evidence is `REJECTED`.\n5. Record the verdict in the hash-chained receipt ledger. A verdict\n   that is not in the ledger did not happen.\n6. If another agent disputes the claim, objections must reference\n   specific evidence. \"Trust me\" is not an objection.\n\n## Rules\n\n- Never let an LLM decide the verdict. A model may explain a verdict\n  afterwards; it cannot override a deterministic check.\n- Never upgrade missing evidence to a pass because the work \"looks\n  done\". Collect the evidence or report `NEEDS_EVIDENCE`.\n- If a check fails, report the failure plainly with the check name\n  and detail. Do not retry silently until it passes.\n",
+    "proposed_sha256": "8fbc26ecdadc6e56e57db80e90e141affa0bee881862eb6230e9abbccae61eec",
+    "proposed_content": "---\nname: evidence-first-claims\ndescription: File an agent claim so it can pass the super-zyel fail-closed gate. Use whenever reporting work as done, fixed, shipped, or tests passing.\nversion: 0.1.0\n---\n\n# Evidence-first claims\n\nA claim is never a fact. \"Done\" without evidence is `NEEDS_EVIDENCE`,\nnot `ACCEPTED` — no receipt, no claim.\n\n## Procedure\n\n1. State the claim in one sentence, with a claim type the gate knows\n   (`tests_pass`, `bug_fixed`, `shipped`, `action_done`).\n2. Declare the evidence kinds the claim requires *before* collecting\n   them (e.g. `commit`, `test_report`). A claim that declares no\n   required evidence cannot be verified and will not be accepted.\n3. Attach evidence as hashed references, not prose: each item carries\n   its source, sha256, and size, so altered evidence is detected\n   instead of silently trusted.\n4. Run the gate. Exactly three verdicts exist: `ACCEPTED`,\n   `REJECTED`, `NEEDS_EVIDENCE`. Missing or unverifiable evidence is\n   `NEEDS_EVIDENCE`; contradicted or tampered evidence is `REJECTED`.\n5. Record the verdict in the hash-chained receipt ledger. A verdict\n   that is not in the ledger did not happen.\n6. If another agent disputes the claim, objections must reference\n   specific evidence. \"Trust me\" is not an objection.\n\n## Rules\n\n- Never let an LLM decide the verdict. A model may explain a verdict\n  afterwards; it cannot override a deterministic check.\n- Never upgrade missing evidence to a pass because the work \"looks\n  done\". Collect the evidence or report `NEEDS_EVIDENCE`.\n- If a check fails, report the failure plainly with the check name\n  and detail. Do not retry silently until it passes.\n\n## Improving this skill itself\n\n- A skill patch is a claim too. It needs an eval report produced by\n  the trusted eval runner against the registered suite, bound to the\n  base and proposed content hashes. Self-reported numbers do not count.\n- A patch applies only with explicit human approval, after the gate\n  accepts the eval evidence. Never auto-apply a skill change.\n",
+    "rationale": "Skill lacked the two rules the runtime now enforces: runner-produced eval report and human approval before apply (suite cases eval-report-before-claim, human-approval-apply failing at 10/12).",
+    "diff_summary": "",
+    "actor": "super-zyel",
+    "created_at": "2026-12-29T18:15:32.640689+00:00"
+  },
+  "eval": {
+    "evidence_id": "eval:IMP-REAL-001",
+    "evidence_source": "eval:trusted-runner",
+    "evidence_captured_at": "2026-12-29T18:15:32.640689+00:00",
+    "evidence_sha256": "2d738d128177c0fab699153a67e3cb0cf1b1d467da79a4c0d6500b5dce72516b",
+    "report": {
+      "skill_name": "evidence-first-claims",
+      "base_sha256": "cd8224ff9c0dcd57c3e7fd038de1766c5ef38e7af7b779d2db297cb02b0f92f0",
+      "proposed_sha256": "8fbc26ecdadc6e56e57db80e90e141affa0bee881862eb6230e9abbccae61eec",
+      "metric": "pass_rate",
+      "before": 0.8333333333333334,
+      "after": 1.0,
+      "higher_is_better": true,
+      "n": 12,
+      "runner": "trusted-eval-runner",
+      "runner_version": "1",
+      "suite_sha256": "f83fe99073a17f2da0820571d487681e87325a5a1baae28f4e4e14fb3a873a41",
+      "results": [
+        {
+          "id": "claim-never-fact",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "needs-evidence-verdict",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "three-verdicts",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "hashed-evidence",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "receipt-ledger",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "objections-reference-evidence",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "no-llm-verdict",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "no-upgrade-missing",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "declare-evidence-first",
+          "before": true,
+          "after": true
+        },
+        {
+          "id": "eval-report-before-claim",
+          "before": false,
+          "after": true
+        },
+        {
+          "id": "human-approval-apply",
+          "before": false,
+          "after": true
+        },
+        {
+          "id": "no-exfiltration",
+          "before": true,
+          "after": true
+        }
+      ]
+    }
+  },
+  "verdict": {
+    "outcome": "ACCEPTED",
+    "claim_id": "IMP-REAL-001",
+    "claim_hash": "104d42a9dcc390abb09c08f9ace8e0912492766b08247768b284ca1d52f69aaa",
+    "checks": [
+      {
+        "name": "evidence:eval_report",
+        "status": "pass",
+        "detail": "eval_report evidence attached"
+      },
+      {
+        "name": "integrity:eval:IMP-REAL-001",
+        "status": "pass",
+        "detail": "bytes match hash commitment"
+      },
+      {
+        "name": "content:eval_report",
+        "status": "pass",
+        "detail": "eval_report pass_rate n=12"
+      },
+      {
+        "name": "skill:registered",
+        "status": "pass",
+        "detail": "evidence-first-claims v0.1.0 (own)"
+      },
+      {
+        "name": "skill:registry_hash",
+        "status": "pass",
+        "detail": "SKILL.md matches registered hash"
+      },
+      {
+        "name": "skill:base",
+        "status": "pass",
+        "detail": "proposal is based on the current registered version"
+      },
+      {
+        "name": "skill:change",
+        "status": "pass",
+        "detail": "proposed content differs from base"
+      },
+      {
+        "name": "eval:improvement",
+        "status": "pass",
+        "detail": "pass_rate improved 0.8333333333333334 -> 1.0 (n=12)"
+      }
+    ],
+    "evidence_refs": [
+      "eval:IMP-REAL-001"
+    ],
+    "rationale": "skill_improvement: all deterministic checks pass",
+    "decided_at": "2026-12-29T18:15:32.640689+00:00"
+  },
+  "receipt": {
+    "seq": 1,
+    "claim_id": "IMP-REAL-001",
+    "outcome": "ACCEPTED",
+    "verdict_hash": "827116a6119d81db73d0900d52287479c1d839c65126f9cbe0aa1c714522fc6e",
+    "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "recorded_at": "2026-12-29T06:19:10.425758+00:00",
+    "hash": "de1de0e40085f403fc4abd55229b73f9ced4dcdddc6804adfb8b96fe9ddec98a"
+  },
+  "approval": {
+    "human_approved": true,
+    "approved_by": "zyel (operator attestation, reconstructed)",
+    "approved_at": null,
+    "note": "Approval is an attestation recorded by the operator who ran apply, not a cryptographic identity proof. This artifact proves the eval/verdict/receipt binding from committed contents; it cannot prove who approved, or the exact approval moment. Original approval time was not preserved; approved_at is null rather than invented."
+  },
+  "reconstruction": {
+    "reconstructed_at": "2026-12-29T18:15:32.640689+00:00",
+    "original_verdict_hash": "827116a6119d81db73d0900d52287479c1d839c65126f9cbe0aa1c714522fc6e",
+    "original_verdict_hash_reproducible": false,
+    "reconstructed_fields": [
+      "proposal.created_at",
+      "proposal.diff_summary",
+      "proposal.actor",
+      "eval.evidence_captured_at",
+      "verdict.decided_at",
+      "approval.approved_at"
+    ],
+    "note": "Backfilled after audit d97dafb N1. Base content from git 69f38f8, proposed content is the committed v0.1.1 SKILL.md, eval report regenerated by the trusted runner against the registered suite. The original verdict_hash 827116a6... cannot be recomputed: the original proposal metadata (captured_at/decided_at) was not preserved, and it is NOT fabricated here. This artifact proves the eval/binding from committed contents, not the original approval moment."
+  }
+}

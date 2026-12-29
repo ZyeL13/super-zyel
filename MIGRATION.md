@@ -1,7 +1,8 @@
 # Migration & repo cleanup plan
 
 Status as of 2026-12-29. super-zyel is public
-(github.com/ZyeL13/super-zyel, main `9ed2610`). On zyel's explicit
+(github.com/ZyeL13/super-zyel; first pushed main `9ed2610`,
+head has moved since -- see the repo). On zyel's explicit
 go the same day: **5 repos deleted** (agentbid, moss-moon-greenhouse,
 afterimage-protocol, exit-protocol, exit-capacity — verified 404,
 exit code backed up locally first) and **9 repos archived**
@@ -36,7 +37,8 @@ stays separate; x is a future consumer only.
 1. **Merge verified locally** — this repo builds, demo runs, tests
    green. ✅ (v0)
 2. **Push super-zyel** to GitHub and confirm the public repo is
-   complete. ✅ (29 Dec, main `9ed2610`, tree verified)
+   complete. ✅ (29 Dec, first push main `9ed2610`, tree verified;
+   head has moved since)
 3. **Pointer README** in each original repo: "merged into
    super-zyel" + link. Old links keep working. (Pending for
    receipt-agent / deadlock / witness.)

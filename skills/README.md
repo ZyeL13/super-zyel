@@ -31,3 +31,33 @@ other claim (see `evidence_runtime/self_improve.py`):
    requires explicit human approval. There is no auto-apply path.
 5. An applied patch bumps the version, updates the registry hash,
    and appends a hash-chained receipt.
+
+## Cycle artifacts + suite ceiling
+
+Every applied cycle leaves a committable artifact at
+`cycles/<proposal-id>.json` (proposal with base+proposed content,
+full runner eval report, verdict, receipt, approval attestation),
+emitted by `apply_and_record_cycle` in `evidence_runtime/cycle.py`.
+Verify one from committed contents alone:
+
+```bash
+python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
+```
+
+A receipt without its artifact proves nothing: a hand-forged receipt
+verifies identically in the hash chain, but fails artifact
+verification because its `verdict_hash` does not commit to the
+committed verdict. Approval in the artifact is an operator
+attestation, not a cryptographic identity proof.
+
+First real cycle: IMP-REAL-001 took evidence-first-claims to v0.1.1
+(runner eval 10/12 -> 12/12, receipt `de1de0e4` in `receipts.jsonl`).
+Its artifact was backfilled after audit d97dafb N1 and declares the
+reconstruction gap: the original verdict hash cannot be recomputed
+because the original proposal metadata was not preserved.
+
+Suite ceiling, honestly: evidence-first-claims now scores 12/12, so
+no further patch to it can pass the eval gate until the suite gains
+cases the current content fails. Growing the suite is a
+human-reviewed change, never something the proposer does to make
+its own patch pass.

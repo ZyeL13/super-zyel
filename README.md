@@ -26,7 +26,8 @@ Mau lihat langsung?
 python3 -m evidence_runtime               # demo klaim + gate + receipt
 python3 -m evidence_runtime improve-demo  # demo loop self-improvement
 python3 -m evidence_runtime eval          # jalanin eval suite skill
-python3 -m pytest                         # 116 tes
+python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
+python3 -m pytest                         # 127 tes
 ```
 
 Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
@@ -40,6 +41,10 @@ Super-zyel boleh ngusulin perubahan ke skill-nya sendiri. Tapi usulan itu diperl
 Batas jujurnya: runner ini kode tepercaya di repo yang sama, jadi yang bisa mengubah runner, suite, atau registry memang sudah di dalam batas kepercayaan. Yang tertutup adalah pengusul yang mengarang angka. Yang belum tertutup adalah kualitas suite-nya sendiri, kasus eval yang lemah tetap bisa diakali dengan menulis ke arah tesnya.
 
 Kenapa? Karena skill itu instruksi yang bakal diikuti agent, jadi perlakuannya harus kayak kode. Penerapan terakhir tetap butuh approve manusia secara eksplisit. Nggak ada jalur auto-apply. Agent yang bisa mengubah dirinya sendiri diam-diam itu bukan fitur, itu masalah.
+
+Siklus pertamanya sudah kejadian beneran, bukan demo: skill `evidence-first-claims` naik ke v0.1.1 lewat proposal IMP-REAL-001, eval runner membuktikan 10/12 jadi 12/12, gate ACCEPTED, manusia approve, receipt `de1de0e4` tercatat di `skills/receipts.jsonl`. Terus auditor luar nunjuk lubangnya: receipt doang itu nggak membuktikan apa-apa, karena proposal, laporan eval, dan verdict-nya nggak ikut ke-commit, jadi receipt karangan tangan verifikasinya identik. Bener juga. Makanya sekarang setiap siklus yang diterapkan wajib ninggalin artefak lengkap di `skills/cycles/<proposal-id>.json`, dan siapa pun bisa hitung ulang binding-nya pakai `verify-cycle`. Artefak IMP-REAL-001 sendiri hasil rekonstruksi belakangan, dan dia ngaku apa adanya: verdict hash aslinya nggak bisa dihitung ulang karena metadata proposal aslinya nggak kesimpan, jadi statusnya `PASS_WITH_RECONSTRUCTION_GAP`, bukan PASS bersih. Approval manusia juga gue tulis jujur sebagai atestasi operator, bukan bukti identitas kriptografis.
+
+Satu batas lagi yang sekarang kelihatan: skill-nya sudah mentok di plafon suite, 12/12. Patch berikutnya ke skill itu nggak akan bisa lolos gate eval sampai suite-nya ditambah kasus baru yang konten sekarang gagal. Nambah kasus itu perubahan yang harus di-review manusia, bukan diakali agent.
 
 ## Ini gabungan dari mana?
 

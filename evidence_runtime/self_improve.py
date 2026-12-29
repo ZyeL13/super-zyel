@@ -1,0 +1,256 @@
+"""Self-improvement loop: a skill patch is a claim, judged by the gate.
+
+An agent that wants to change its own skills does not get a shortcut.
+It files a SkillPatchProposal; the proposal becomes a Claim in the
+evidence runtime; the evidence is an eval report (metric before vs
+after, hashed as an EvidenceRef); the fail-closed gate decides.
+Missing eval -> NEEDS_EVIDENCE. Regression, base-hash drift, or
+tampered evidence -> REJECTED. Improvement with all checks passing
+-> ACCEPTED, and even then applying requires explicit human approval:
+there is no auto-apply path, because skills are instructions the
+agent will follow and are therefore treated like code. No LLM
+anywhere in the verdict path.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .gate import DEFAULT_CLAIM_TYPES, evaluate
+from .ledger import ReceiptLedger
+from .schema import (Action, Check, Claim, EvidenceRef, Outcome, Receipt,
+                     Verdict, canonical, now_iso, sha256_hex)
+
+CLAIM_TYPE = "skill_improvement"
+EVAL_KIND = "eval_report"
+
+
+@dataclass
+class SkillEntry:
+    name: str
+    version: str
+    path: str                # relative to the skills root
+    sha256: str              # of the SKILL.md bytes
+    provenance: str = "own"  # own | curated | external
+    status: str = "active"
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "version": self.version,
+                "path": self.path, "sha256": self.sha256,
+                "provenance": self.provenance, "status": self.status}
+
+
+class SkillRegistry:
+    """skills/registry.json plus hash verification of every SKILL.md."""
+
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.entries: dict[str, SkillEntry] = {}
+        self.load()
+
+    @property
+    def registry_path(self) -> Path:
+        return self.root / "registry.json"
+
+    def load(self) -> None:
+        data = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        self.entries = {e["name"]: SkillEntry(**e) for e in data["skills"]}
+
+    def save(self) -> None:
+        data = {"skills": [self.entries[k].to_dict()
+                           for k in sorted(self.entries)]}
+        self.registry_path.write_text(
+            json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def get(self, name: str) -> SkillEntry | None:
+        return self.entries.get(name)
+
+    def skill_bytes(self, entry: SkillEntry) -> bytes:
+        return (self.root / entry.path).read_bytes()
+
+    def verify_entry(self, entry: SkillEntry) -> str | None:
+        """None if the file matches its registered hash, else the error."""
+        path = self.root / entry.path
+        if not path.is_file():
+            return f"skill file missing: {entry.path}"
+        if sha256_hex(path.read_bytes()) != entry.sha256:
+            return (f"skill file hash does not match registry "
+                    f"(tampered or unregistered edit): {entry.name}")
+        return None
+
+    def verify(self) -> list[str]:
+        return [err for e in self.entries.values()
+                if (err := self.verify_entry(e))]
+
+
+def make_eval_evidence(eval_report: dict, *, evidence_id: str,
+                       source: str = "eval:local",
+                       captured_at: str | None = None,
+                       ) -> tuple[EvidenceRef, bytes]:
+    """Hash an eval report {metric, before, after, higher_is_better, n}
+    into an EvidenceRef plus the canonical bytes to re-hash against."""
+    data = canonical(eval_report).encode("utf-8")
+    ref = EvidenceRef.from_bytes(
+        id=evidence_id, kind=EVAL_KIND, source=source, data=data,
+        captured_at=captured_at, metadata={"metric": eval_report.get("metric")})
+    return ref, data
+
+
+@dataclass
+class SkillPatchProposal:
+    id: str
+    skill_name: str
+    base_version: str
+    base_sha256: str
+    proposed_content: str
+    rationale: str
+    diff_summary: str = ""
+    eval_report: dict | None = None
+    eval_evidence: EvidenceRef | None = None
+    eval_data: bytes | None = field(default=None, repr=False)
+    actor: str = "super-zyel"
+    created_at: str = field(default_factory=now_iso)
+
+    def to_claim(self) -> Claim:
+        evidence = [self.eval_evidence] if self.eval_evidence else []
+        return Claim(
+            id=self.id,
+            action=Action(id=f"ACT-{self.id}", actor=self.actor,
+                          kind="skill_patch",
+                          description=self.diff_summary or self.rationale,
+                          metadata={"skill": self.skill_name,
+                                    "base_version": self.base_version,
+                                    "base_sha256": self.base_sha256,
+                                    "proposed_sha256": sha256_hex(
+                                        self.proposed_content)}),
+            claim_type=CLAIM_TYPE,
+            statement=(f"skill {self.skill_name} improves: "
+                       f"{self.rationale}"),
+            required_evidence=(EVAL_KIND,),
+            evidence=evidence, created_at=self.created_at)
+
+
+def _eval_check(proposal: SkillPatchProposal) -> Check:
+    report = proposal.eval_report
+    if report is None:
+        return Check("eval:improvement", "missing",
+                     "no eval report attached")
+    try:
+        before = float(report["before"])
+        after = float(report["after"])
+        n = int(report["n"])
+        higher = bool(report["higher_is_better"])
+        metric = str(report["metric"])
+    except (KeyError, TypeError, ValueError):
+        return Check("eval:improvement", "fail",
+                     "eval report malformed: needs metric, before, "
+                     "after, higher_is_better, n")
+    if n < 1:
+        return Check("eval:improvement", "fail",
+                     f"eval sample size n={n} proves nothing")
+    improved = after > before if higher else after < before
+    if not improved:
+        return Check("eval:improvement", "fail",
+                     f"{metric} did not improve: {before} -> {after} "
+                     f"(n={n}, higher_is_better={higher})")
+    return Check("eval:improvement", "pass",
+                 f"{metric} improved {before} -> {after} (n={n})")
+
+
+def evaluate_proposal(registry: SkillRegistry,
+                      proposal: SkillPatchProposal,
+                      decided_at: str | None = None) -> Verdict:
+    """Judge a skill patch through the same fail-closed gate.
+
+    ACCEPTED means "the evidence supports this patch". It does not
+    mean "applied": apply_proposal still requires human approval.
+    """
+    checks: list[Check] = []
+    entry = registry.get(proposal.skill_name)
+    if entry is None:
+        checks.append(Check("skill:registered", "fail",
+                            f"unknown skill: {proposal.skill_name}"))
+    else:
+        checks.append(Check("skill:registered", "pass",
+                            f"{entry.name} v{entry.version} "
+                            f"({entry.provenance})"))
+        err = registry.verify_entry(entry)
+        checks.append(Check(
+            "skill:registry_hash", "fail" if err else "pass",
+            err or "SKILL.md matches registered hash"))
+        if (proposal.base_version != entry.version
+                or proposal.base_sha256 != entry.sha256):
+            checks.append(Check(
+                "skill:base", "fail",
+                f"proposal base v{proposal.base_version}/"
+                f"{proposal.base_sha256[:12]}... does not match "
+                f"registry v{entry.version}/{entry.sha256[:12]}... "
+                f"(base drift)"))
+        else:
+            checks.append(Check("skill:base", "pass",
+                                "proposal is based on the current "
+                                "registered version"))
+        if sha256_hex(proposal.proposed_content) == entry.sha256:
+            checks.append(Check("skill:change", "fail",
+                                "proposed content is identical to "
+                                "the current skill; nothing to improve"))
+        else:
+            checks.append(Check("skill:change", "pass",
+                                "proposed content differs from base"))
+    checks.append(_eval_check(proposal))
+
+    claim = proposal.to_claim()
+    evidence_data = {}
+    if proposal.eval_evidence is not None and proposal.eval_data is not None:
+        evidence_data[proposal.eval_evidence.id] = proposal.eval_data
+    return evaluate(
+        claim, evidence_data=evidence_data, extra_checks=checks,
+        known_types=DEFAULT_CLAIM_TYPES + (CLAIM_TYPE,),
+        decided_at=decided_at)
+
+
+def _bump_patch(version: str) -> str:
+    parts = version.split(".")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        return f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1}"
+    return f"{version}.1"
+
+
+def apply_proposal(registry: SkillRegistry,
+                   proposal: SkillPatchProposal,
+                   verdict: Verdict,
+                   ledger: ReceiptLedger,
+                   *, human_approved: bool = False,
+                   recorded_at: str | None = None) -> Receipt:
+    """Apply an ACCEPTED proposal. Refuses, in order, when: no explicit
+    human approval, verdict is not ACCEPTED for this proposal, or the
+    skill on disk drifted from the proposal base since evaluation.
+    On success: writes SKILL.md, bumps version, updates the registry
+    hash, appends a hash-chained receipt, returns the receipt."""
+    if not human_approved:
+        raise PermissionError(
+            "skill patches are never auto-applied; explicit human "
+            "approval is required")
+    if verdict.claim_id != proposal.id:
+        raise ValueError("verdict does not belong to this proposal")
+    if verdict.outcome is not Outcome.ACCEPTED:
+        raise PermissionError(
+            f"cannot apply a {verdict.outcome.value} proposal")
+    entry = registry.get(proposal.skill_name)
+    if entry is None:
+        raise ValueError(f"unknown skill: {proposal.skill_name}")
+    err = registry.verify_entry(entry)
+    if err:
+        raise ValueError(err)
+    if entry.sha256 != proposal.base_sha256:
+        raise ValueError(
+            "base hash drift: skill changed since the proposal was "
+            "evaluated; re-propose against the current version")
+
+    data = proposal.proposed_content.encode("utf-8")
+    (registry.root / entry.path).write_bytes(data)
+    entry.version = _bump_patch(entry.version)
+    entry.sha256 = sha256_hex(data)
+    registry.save()
+    return ledger.append(verdict, recorded_at=recorded_at)

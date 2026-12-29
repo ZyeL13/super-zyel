@@ -9,8 +9,9 @@ passes a deterministic **fail-closed gate**, and leaves a
 deterministic check).
 
 ```bash
-python3 -m evidence_runtime          # end-to-end demo
-python3 -m pytest                    # test suite
+python3 -m evidence_runtime               # claim demo
+python3 -m evidence_runtime improve-demo  # self-improvement loop demo
+python3 -m pytest                         # test suite
 ```
 
 Stdlib only, Python ≥ 3.11.
@@ -38,7 +39,42 @@ Dispute: objections must reference known evidence, rounds capped at 3
   the witness PR gate (see below).
 - `evidence_runtime/adapters.py` — `EvidenceProducer` and
   `PolicyEnforcer` interfaces plus thin examples.
-- `evidence_runtime/cli.py` — the demo flow.
+- `evidence_runtime/cli.py` — the demo flows.
+- `evidence_runtime/self_improve.py` — the self-improvement loop
+  (below).
+- `skills/` — curated own skills + hash registry (see
+  `skills/README.md`). The big archive library stays in zskills; it
+  is not imported wholesale.
+
+## Self-improvement
+
+Super-zyel may propose changes to its own skills, but a skill patch
+is a claim, judged by the same fail-closed gate as everything else.
+Skills are instructions the agent will follow, so they are treated
+like code: audited, versioned, hash-registered — never auto-applied.
+
+```
+agent weakness ──► SkillPatchProposal (rationale + proposed SKILL.md)
+                   + eval evidence {metric, before, after, n} hashed
+                        │
+                   gate.evaluate()
+                        ├─ no eval evidence     → NEEDS_EVIDENCE
+                        ├─ regression / base-hash drift /
+                        │  tampered evidence    → REJECTED
+                        └─ improvement, checks pass → ACCEPTED
+                                                        │
+                              explicit human approval ──┤ (required;
+                              no auto-apply path)       ▼
+                   apply: write SKILL.md, bump version, update
+                   registry hash, append hash-chained receipt
+```
+
+`ACCEPTED` means "the evidence supports this patch", not "applied".
+`apply_proposal()` refuses without `human_approved=True`, refuses a
+non-ACCEPTED verdict, and refuses if the skill drifted from the
+proposal's base hash since evaluation. Run it:
+`python3 -m evidence_runtime improve-demo` (on a scratch copy; the
+committed skill is never mutated by the demo).
 
 ## What merged from where
 

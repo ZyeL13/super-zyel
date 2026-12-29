@@ -1,7 +1,8 @@
-"""CLI demo: one end-to-end evidence-first flow.
+"""CLI demos: evidence-first claim flow + self-improvement loop.
 
-    python3 -m evidence_runtime          # run the demo
-    python3 -m evidence_runtime demo     # same
+    python3 -m evidence_runtime               # claim demo
+    python3 -m evidence_runtime demo          # same
+    python3 -m evidence_runtime improve-demo  # skill patch loop
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
 -> gate verdict -> receipt appended to the hash chain. Then the same
@@ -10,12 +11,18 @@ must reference evidence). No LLM anywhere in the verdict path.
 """
 from __future__ import annotations
 
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 from .adapters import BudgetPolicyEnforcer, StaticEvidenceProducer
 from .gate import evaluate
 from .ledger import ReceiptLedger
 from .schema import Action, Claim, Dispute, Outcome
+from .self_improve import (SkillPatchProposal, SkillRegistry,
+                           apply_proposal, evaluate_proposal,
+                           make_eval_evidence)
 from .witness_adapter import WitnessGateAdapter
 
 T0 = "2026-12-29T00:00:00+00:00"  # fixed demo clock: reproducible hashes
@@ -92,12 +99,91 @@ def run_demo(out=print) -> int:
     return 0 if ledger.verify_chain() else 1
 
 
+def run_improve_demo(out=print) -> int:
+    """Skill patch loop, run on a scratch copy so the committed skill
+    is never mutated: no eval -> NEEDS_EVIDENCE; regression ->
+    REJECTED; improvement without human approval -> ACCEPTED but
+    apply refused; with approval -> applied + receipt."""
+    skills_src = Path(__file__).resolve().parent.parent / "skills"
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp) / "skills"
+        shutil.copytree(skills_src, scratch)
+        registry = SkillRegistry(scratch)
+        entry = registry.get("evidence-first-claims")
+        assert entry is not None and not registry.verify()
+        base = registry.skill_bytes(entry).decode("utf-8")
+        proposed = base + ("\n- Attach the eval report before claiming "
+                           "an improvement; a patch without eval "
+                           "evidence is NEEDS_EVIDENCE.\n")
+        ledger = ReceiptLedger()
+
+        def proposal(pid: str, report: dict | None) -> SkillPatchProposal:
+            ref = data = None
+            if report is not None:
+                ref, data = make_eval_evidence(
+                    report, evidence_id=f"eval:{pid}", captured_at=T0)
+            return SkillPatchProposal(
+                id=pid, skill_name=entry.name,
+                base_version=entry.version, base_sha256=entry.sha256,
+                proposed_content=proposed,
+                rationale="claims filed with eval evidence attached",
+                diff_summary="add eval-evidence rule",
+                eval_report=report, eval_evidence=ref, eval_data=data,
+                created_at=T0)
+
+        # 1) No eval evidence -> NEEDS_EVIDENCE, never ACCEPTED.
+        p1 = proposal("IMP-001", None)
+        v1 = evaluate_proposal(registry, p1, decided_at=T0)
+        out(f"[1] proposal {p1.id} without eval: {v1.outcome.value}")
+        assert v1.outcome is Outcome.NEEDS_EVIDENCE
+
+        # 2) Eval regression -> REJECTED.
+        p2 = proposal("IMP-002", {"metric": "claims_accepted_rate",
+                                  "before": 0.80, "after": 0.62,
+                                  "higher_is_better": True, "n": 50})
+        v2 = evaluate_proposal(registry, p2, decided_at=T0)
+        out(f"[2] proposal {p2.id} with regression "
+            f"(0.80 -> 0.62): {v2.outcome.value}")
+        assert v2.outcome is Outcome.REJECTED
+
+        # 3) Improvement -> ACCEPTED, but apply without human
+        #    approval is refused. No auto-apply path exists.
+        p3 = proposal("IMP-003", {"metric": "claims_accepted_rate",
+                                  "before": 0.62, "after": 0.80,
+                                  "higher_is_better": True, "n": 50})
+        v3 = evaluate_proposal(registry, p3, decided_at=T0)
+        out(f"[3] proposal {p3.id} with improvement "
+            f"(0.62 -> 0.80): {v3.outcome.value}")
+        assert v3.outcome is Outcome.ACCEPTED
+        try:
+            apply_proposal(registry, p3, v3, ledger, recorded_at=T0)
+            out("    ERROR: applied without human approval")
+            return 1
+        except PermissionError as exc:
+            out(f"    apply without human approval refused: {exc}")
+
+        # 4) With explicit human approval -> applied in scratch,
+        #    version bumped, registry hash updated, receipt chained.
+        receipt = apply_proposal(registry, p3, v3, ledger,
+                                 human_approved=True, recorded_at=T0)
+        new_entry = registry.get(entry.name)
+        out(f"[4] human approved -> applied: {entry.name} "
+            f"v{new_entry.version}, registry verify: "
+            f"{registry.verify() or 'clean'}")
+        out(f"    receipt #{receipt.seq} hash={receipt.hash[:16]}... "
+            f"ledger chain valid: {ledger.verify_chain()}")
+        return 0 if ledger.verify_chain() and not registry.verify() else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] not in ("demo",):
-        print("usage: python3 -m evidence_runtime [demo]", file=sys.stderr)
-        return 2
-    return run_demo()
+    if not argv or argv[0] == "demo":
+        return run_demo()
+    if argv[0] == "improve-demo":
+        return run_improve_demo()
+    print("usage: python3 -m evidence_runtime [demo|improve-demo]",
+          file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

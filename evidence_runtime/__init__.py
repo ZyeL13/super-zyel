@@ -9,7 +9,7 @@ from .schema import (Action, Check, Claim, Dispute, EvidenceRef, Objection,
                      Outcome, Receipt, Verdict)
 from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
                            apply_proposal, evaluate_proposal,
-                           make_eval_evidence)
+                           make_bound_eval_report, make_eval_evidence)
 from .witness_adapter import WitnessGateAdapter, witness_check
 
 __version__ = "0.1.0"
@@ -19,4 +19,5 @@ __all__ = ["Action", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute",
            "ReceiptLedger", "SkillEntry", "SkillPatchProposal",
            "SkillRegistry", "StaticEvidenceProducer", "Verdict",
            "WitnessGateAdapter", "apply_proposal", "evaluate",
-           "evaluate_proposal", "make_eval_evidence", "witness_check"]
+           "evaluate_proposal", "make_bound_eval_report",
+           "make_eval_evidence", "witness_check"]

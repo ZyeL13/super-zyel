@@ -14,8 +14,10 @@ anywhere in the verdict path.
 from __future__ import annotations
 
 import json
+import math
+import os
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .gate import DEFAULT_CLAIM_TYPES, evaluate
 from .ledger import ReceiptLedger
@@ -43,7 +45,16 @@ class SkillEntry:
 
 
 class SkillRegistry:
-    """skills/registry.json plus hash verification of every SKILL.md."""
+    """skills/registry.json plus hash verification of every SKILL.md.
+
+    Every path that reaches the filesystem goes through one guard:
+    entry.path must be relative, contain no ".." components, resolve
+    inside the resolved skills root, and no component under the root
+    (parent dirs or the file itself) may be a symlink. Duplicate
+    skill names or paths in the registry are an error, never a
+    silent shadow. The guard runs at load and again at every
+    read/write, so a forged entry object cannot escape either.
+    """
 
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -54,25 +65,78 @@ class SkillRegistry:
     def registry_path(self) -> Path:
         return self.root / "registry.json"
 
+    def _guarded_path(self, entry: SkillEntry) -> Path:
+        """Resolve entry.path inside the root or raise ValueError."""
+        raw = entry.path
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"skill path must be a non-empty string: "
+                             f"{raw!r}")
+        pure = PurePosixPath(raw.replace("\\", "/"))
+        if pure.is_absolute() or Path(raw).is_absolute():
+            raise ValueError(f"skill path must be relative: {raw!r}")
+        if any(part in ("..", "") for part in pure.parts):
+            raise ValueError(f"skill path escapes skills root: {raw!r}")
+        root_resolved = self.root.resolve()
+        candidate = self.root.joinpath(*pure.parts)
+        # No symlink components under the root, dirs or file.
+        current = self.root
+        for part in pure.parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(
+                    f"skill path traverses a symlink: {raw!r}")
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(f"skill path escapes skills root: {raw!r}")
+        return candidate
+
+    def _guard_registry_file(self) -> None:
+        if self.registry_path.is_symlink():
+            raise ValueError("registry.json must not be a symlink")
+
     def load(self) -> None:
+        self._guard_registry_file()
         data = json.loads(self.registry_path.read_text(encoding="utf-8"))
-        self.entries = {e["name"]: SkillEntry(**e) for e in data["skills"]}
+        entries: dict[str, SkillEntry] = {}
+        seen_paths: dict[Path, str] = {}
+        for raw_entry in data["skills"]:
+            try:
+                entry = SkillEntry(**raw_entry)
+            except TypeError as exc:
+                raise ValueError(f"malformed registry entry: {exc}") from exc
+            if entry.name in entries:
+                raise ValueError(
+                    f"duplicate skill name in registry: {entry.name}")
+            resolved = self._guarded_path(entry).resolve()
+            if resolved in seen_paths:
+                raise ValueError(
+                    f"duplicate skill path in registry: {entry.path} "
+                    f"({seen_paths[resolved]} and {entry.name})")
+            entries[entry.name] = entry
+            seen_paths[resolved] = entry.name
+        self.entries = entries
 
     def save(self) -> None:
+        self._guard_registry_file()
         data = {"skills": [self.entries[k].to_dict()
                            for k in sorted(self.entries)]}
-        self.registry_path.write_text(
-            json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp = self.registry_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n",
+                       encoding="utf-8")
+        os.replace(tmp, self.registry_path)
 
     def get(self, name: str) -> SkillEntry | None:
         return self.entries.get(name)
 
     def skill_bytes(self, entry: SkillEntry) -> bytes:
-        return (self.root / entry.path).read_bytes()
+        return self._guarded_path(entry).read_bytes()
 
     def verify_entry(self, entry: SkillEntry) -> str | None:
         """None if the file matches its registered hash, else the error."""
-        path = self.root / entry.path
+        try:
+            path = self._guarded_path(entry)
+        except ValueError as exc:
+            return str(exc)
         if not path.is_file():
             return f"skill file missing: {entry.path}"
         if sha256_hex(path.read_bytes()) != entry.sha256:
@@ -96,6 +160,19 @@ def make_eval_evidence(eval_report: dict, *, evidence_id: str,
         id=evidence_id, kind=EVAL_KIND, source=source, data=data,
         captured_at=captured_at, metadata={"metric": eval_report.get("metric")})
     return ref, data
+
+
+def make_bound_eval_report(*, skill_name: str, base_sha256: str,
+                           proposed_sha256: str, metric: str,
+                           before: float, after: float,
+                           higher_is_better: bool, n: int) -> dict:
+    """An eval report committed to exactly one patch: this skill,
+    this base, this proposed content. An eval that does not name
+    what it evaluated proves nothing about a different patch."""
+    return {"skill_name": skill_name, "base_sha256": base_sha256,
+            "proposed_sha256": proposed_sha256, "metric": metric,
+            "before": before, "after": after,
+            "higher_is_better": higher_is_better, "n": n}
 
 
 @dataclass
@@ -159,16 +236,40 @@ def _eval_check(proposal: SkillPatchProposal) -> Check:
                      "eval_report does not match the hashed eval "
                      "evidence; the hashed report is the only one "
                      "that counts")
+    # The eval must commit to this exact patch (skill, base,
+    # proposed content); an improving eval for anything else is
+    # not evidence for this proposal.
+    bound = {"skill_name": proposal.skill_name,
+             "base_sha256": proposal.base_sha256,
+             "proposed_sha256": sha256_hex(proposal.proposed_content)}
+    for key, expected in bound.items():
+        if report.get(key) != expected:
+            return Check("eval:improvement", "fail",
+                         f"eval report is not bound to this proposal: "
+                         f"{key}={report.get(key)!r}, expected "
+                         f"{expected!r}")
     try:
-        before = float(report["before"])
-        after = float(report["after"])
-        n = int(report["n"])
-        higher = bool(report["higher_is_better"])
-        metric = str(report["metric"])
+        before_raw, after_raw = report["before"], report["after"]
+        n_raw, higher, metric = (report["n"],
+                                 report["higher_is_better"],
+                                 report["metric"])
+        if (isinstance(before_raw, bool)
+                or isinstance(after_raw, bool)
+                or not isinstance(before_raw, (int, float))
+                or not isinstance(after_raw, (int, float))
+                or isinstance(n_raw, bool)
+                or not isinstance(n_raw, int)
+                or not isinstance(higher, bool)
+                or not isinstance(metric, str) or not metric.strip()):
+            raise ValueError("bad types")
+        before, after, n = float(before_raw), float(after_raw), n_raw
     except (KeyError, TypeError, ValueError):
         return Check("eval:improvement", "fail",
                      "eval report malformed: needs metric, before, "
                      "after, higher_is_better, n")
+    if not (math.isfinite(before) and math.isfinite(after)):
+        return Check("eval:improvement", "fail",
+                     "eval before/after must be finite numbers")
     if n < MIN_EVAL_N:
         return Check("eval:improvement", "fail",
                      f"eval sample size n={n} proves nothing "
@@ -215,7 +316,11 @@ def evaluate_proposal(registry: SkillRegistry,
             checks.append(Check("skill:base", "pass",
                                 "proposal is based on the current "
                                 "registered version"))
-        if sha256_hex(proposal.proposed_content) == entry.sha256:
+        if not isinstance(proposal.proposed_content, str) or \
+                not proposal.proposed_content.strip():
+            checks.append(Check("skill:change", "fail",
+                                "proposed content is empty"))
+        elif sha256_hex(proposal.proposed_content) == entry.sha256:
             checks.append(Check("skill:change", "fail",
                                 "proposed content is identical to "
                                 "the current skill; nothing to improve"))
@@ -247,28 +352,47 @@ def apply_proposal(registry: SkillRegistry,
                    ledger: ReceiptLedger,
                    *, human_approved: bool = False,
                    recorded_at: str | None = None) -> Receipt:
-    """Apply an ACCEPTED proposal. Refuses, in order, when: no explicit
-    human approval, verdict is not ACCEPTED for this proposal, or the
-    skill on disk drifted from the proposal base since evaluation.
-    On success: writes SKILL.md, bumps version, updates the registry
-    hash, appends a hash-chained receipt, returns the receipt."""
-    if not human_approved:
+    """Apply an ACCEPTED proposal. The caller-supplied verdict is
+    never trusted: the proposal is re-evaluated here through the
+    gate, the fresh verdict must be ACCEPTED, and the caller's
+    verdict must match it (claim_id, claim_hash, outcome, check
+    names+statuses, evidence refs). A forged verdict, or a real
+    REJECTED verdict with its outcome flipped, therefore cannot
+    apply anything. claim_hash alone authenticates nothing, since
+    anyone can compute it from the proposal.
+
+    Refuses, in order, when: human approval is not exactly True,
+    either verdict is invalid/mismatched/not ACCEPTED, or the skill
+    drifted from the proposal base. Apply is atomic: if the ledger
+    append (or any step) fails, the skill file, registry entry and
+    registry file are rolled back, so there is never an applied
+    skill without a receipt or a receipt without an apply.
+    """
+    if type(human_approved) is not bool or human_approved is not True:
         raise PermissionError(
             "skill patches are never auto-applied; explicit human "
-            "approval is required")
-    if verdict.claim_id != proposal.id:
-        raise ValueError("verdict does not belong to this proposal")
-    if verdict.claim_hash != proposal.to_claim().claim_hash():
+            "approval (exactly True) is required")
+    errors = verdict.validate()
+    if errors:
+        raise ValueError(f"refusing invalid verdict: {errors}")
+    fresh = evaluate_proposal(registry, proposal,
+                              decided_at=verdict.decided_at)
+    if (verdict.claim_id != fresh.claim_id
+            or verdict.claim_hash != fresh.claim_hash
+            or verdict.outcome is not fresh.outcome
+            or [(c.name, c.status) for c in verdict.checks]
+               != [(c.name, c.status) for c in fresh.checks]
+            or list(verdict.evidence_refs) != list(fresh.evidence_refs)):
         raise ValueError(
-            "verdict claim_hash does not match this proposal; a "
-            "verdict for a different proposal with the same id "
-            "cannot be reused")
-    if verdict.outcome is not Outcome.ACCEPTED:
+            "caller verdict does not match a fresh evaluation of "
+            "this proposal; forged or stale verdicts cannot apply")
+    if fresh.outcome is not Outcome.ACCEPTED:
         raise PermissionError(
-            f"cannot apply a {verdict.outcome.value} proposal")
+            f"cannot apply a {fresh.outcome.value} proposal")
     entry = registry.get(proposal.skill_name)
-    if entry is None:
+    if entry is None:  # unreachable after ACCEPTED, kept fail-closed
         raise ValueError(f"unknown skill: {proposal.skill_name}")
+    path = registry._guarded_path(entry)
     err = registry.verify_entry(entry)
     if err:
         raise ValueError(err)
@@ -277,9 +401,32 @@ def apply_proposal(registry: SkillRegistry,
             "base hash drift: skill changed since the proposal was "
             "evaluated; re-propose against the current version")
 
+    # Snapshot everything the apply touches, for rollback.
+    old_bytes = path.read_bytes()
+    old_version, old_sha = entry.version, entry.sha256
+    old_registry_bytes = registry.registry_path.read_bytes()
+    receipts_before = len(getattr(ledger, "receipts", []))
     data = proposal.proposed_content.encode("utf-8")
-    (registry.root / entry.path).write_bytes(data)
-    entry.version = _bump_patch(entry.version)
-    entry.sha256 = sha256_hex(data)
-    registry.save()
-    return ledger.append(verdict, recorded_at=recorded_at)
+    try:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, registry._guarded_path(entry))
+        entry.version = _bump_patch(entry.version)
+        entry.sha256 = sha256_hex(data)
+        registry.save()
+        return ledger.append(fresh, recorded_at=recorded_at)
+    except BaseException:
+        # Roll back: no applied-without-receipt, no receipt-without-apply.
+        try:
+            receipts = getattr(ledger, "receipts", None)
+            if receipts is not None:
+                del receipts[receipts_before:]
+        except Exception:
+            pass
+        entry.version, entry.sha256 = old_version, old_sha
+        try:
+            path.write_bytes(old_bytes)
+            registry.registry_path.write_bytes(old_registry_bytes)
+        except Exception:
+            pass
+        raise

@@ -22,7 +22,8 @@ from .ledger import ReceiptLedger
 from .schema import Action, Claim, Dispute, Outcome
 from .self_improve import (SkillPatchProposal, SkillRegistry,
                            apply_proposal, evaluate_proposal,
-                           make_eval_evidence)
+                           make_bound_eval_report, make_eval_evidence)
+from .schema import sha256_hex
 from .witness_adapter import WitnessGateAdapter
 
 T0 = "2026-12-29T00:00:00+00:00"  # fixed demo clock: reproducible hashes
@@ -120,6 +121,9 @@ def run_improve_demo(out=print) -> int:
         def proposal(pid: str, report: dict | None) -> SkillPatchProposal:
             ref = data = None
             if report is not None:
+                report = make_bound_eval_report(
+                    skill_name=entry.name, base_sha256=entry.sha256,
+                    proposed_sha256=sha256_hex(proposed), **report)
                 ref, data = make_eval_evidence(
                     report, evidence_id=f"eval:{pid}", captured_at=T0)
             return SkillPatchProposal(

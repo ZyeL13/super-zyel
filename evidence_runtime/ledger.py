@@ -19,6 +19,11 @@ class ReceiptLedger:
 
     def append(self, verdict: Verdict,
                recorded_at: str | None = None) -> Receipt:
+        # Never record a verdict the gate could not have produced
+        # (e.g. forged ACCEPTED with failed/empty checks).
+        errors = verdict.validate()
+        if errors:
+            raise ValueError(f"refusing to record invalid verdict: {errors}")
         prev = self.receipts[-1].hash if self.receipts else GENESIS
         receipt = Receipt(
             seq=len(self.receipts) + 1, claim_id=verdict.claim_id,
@@ -29,7 +34,26 @@ class ReceiptLedger:
         self.receipts.append(receipt)
         return receipt
 
-    def verify_chain(self) -> bool:
+    def anchor(self) -> tuple[int, str]:
+        """(length, head hash) to store OUTSIDE the ledger.
+
+        Without an external anchor, truncation to a valid prefix (or a
+        full rewrite) is undetectable from the ledger alone; the chain
+        only proves internal consistency. With an anchor recorded
+        elsewhere, verify_chain(anchor=...) detects both.
+        """
+        return (len(self.receipts), self.head_hash())
+
+    def verify_chain(self, *, expected_head: str | None = None,
+                     expected_length: int | None = None,
+                     anchor: tuple[int, str] | None = None) -> bool:
+        if anchor is not None:
+            expected_length, expected_head = anchor
+        if (expected_length is not None
+                and len(self.receipts) != expected_length):
+            return False
+        if expected_head is not None and self.head_hash() != expected_head:
+            return False
         prev = GENESIS
         for i, receipt in enumerate(self.receipts, start=1):
             if receipt.seq != i or receipt.prev_hash != prev:

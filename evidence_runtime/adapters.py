@@ -13,6 +13,7 @@ a consumer or a chain codebase.
 from __future__ import annotations
 
 import json
+import math
 from typing import Protocol, runtime_checkable
 
 from .schema import Action, Check, Claim, EvidenceRef, canonical
@@ -103,6 +104,11 @@ class BudgetPolicyEnforcer:
 
     def __init__(self, max_amount: float,
                  allowed_counterparties: set[str] | None = None):
+        if (isinstance(max_amount, bool)
+                or not isinstance(max_amount, (int, float))
+                or not math.isfinite(max_amount) or max_amount < 0):
+            raise ValueError("max_amount must be a finite, "
+                             "non-negative number")
         self.max_amount = max_amount
         self.allowed = allowed_counterparties
 
@@ -112,6 +118,12 @@ class BudgetPolicyEnforcer:
         if amount is None:
             return Check("policy:budget", "missing",
                          "action carries no amount to check")
+        if (isinstance(amount, bool)
+                or not isinstance(amount, (int, float))
+                or not math.isfinite(amount) or amount < 0):
+            return Check("policy:budget", "fail",
+                         f"amount {amount!r} is not a finite, "
+                         f"non-negative number")
         if amount > self.max_amount:
             return Check("policy:budget", "fail",
                          f"amount {amount} exceeds cap {self.max_amount}")

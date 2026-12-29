@@ -198,7 +198,8 @@ def test_budget_policy_enforcer():
 
 def test_market_snapshot_producer():
     producer = MarketSnapshotProducer({"pool": "P1", "volume_24h": 123})
-    claim = make_claim(required=("market_snapshot",))
+    claim = make_claim(claim_type="action_done",
+                       required=("market_snapshot",))
     claim.evidence = producer.produce(claim)
     assert evaluate(claim, producer.data()).outcome is Outcome.ACCEPTED
     other = make_claim()  # does not require a snapshot
@@ -211,3 +212,76 @@ def test_demo_end_to_end(capsys):
     assert "verdict: ACCEPTED" in out
     assert "NEEDS_EVIDENCE" in out
     assert "chain valid: True" in out
+
+
+# --- audit REJECT regressions (H4 + mediums) ----------------------------
+def test_gate_banana_evidence_never_accepts():
+    ref = EvidenceRef.from_bytes(id="b", kind="banana", source="x",
+                                 data=b"x")
+    claim = make_claim(evidence=[ref], required=("banana",))
+    assert evaluate(claim, {"b": b"x"}).outcome is Outcome.REJECTED
+
+
+def test_gate_claimant_cannot_lower_canonical_requirements():
+    # tests_pass with only a commit: canonical test_report still owed.
+    ref = EvidenceRef.from_bytes(id="c", kind="commit", source="gh",
+                                 data=b"abc")
+    claim = make_claim(evidence=[ref], required=("commit",))
+    assert evaluate(claim, {"c": b"abc"}).outcome is \
+        Outcome.NEEDS_EVIDENCE
+    # bug_fixed declaring nothing still owes commit + test_report.
+    claim2 = make_claim(claim_type="bug_fixed", required=())
+    assert evaluate(claim2).outcome is Outcome.NEEDS_EVIDENCE
+    # action_done with no evidence at all.
+    claim3 = make_claim(claim_type="action_done", required=())
+    assert evaluate(claim3).outcome is Outcome.NEEDS_EVIDENCE
+
+
+def test_gate_empty_evidence_bytes_rejected():
+    ref = EvidenceRef.from_bytes(id="e", kind="test_report", source="ci",
+                                 data=b"")
+    claim = make_claim(evidence=[ref], required=("test_report",))
+    assert evaluate(claim, {"e": b""}).outcome is Outcome.REJECTED
+
+
+def test_ledger_refuses_forged_verdict():
+    forged = Verdict(outcome=Outcome.ACCEPTED, claim_id="c",
+                     claim_hash="a" * 64, checks=[], rationale="trust me")
+    with pytest.raises(ValueError, match="invalid verdict"):
+        ReceiptLedger().append(forged, recorded_at=T0)
+
+
+def test_ledger_truncation_detected_only_with_anchor():
+    claim, data = full_claim()
+    ledger = ReceiptLedger()
+    for _ in range(3):
+        ledger.append(evaluate(claim, data, decided_at=T0),
+                      recorded_at=T0)
+    anchor = ledger.anchor()
+    assert ledger.verify_chain(anchor=anchor)
+    ledger.receipts = ledger.receipts[:1]  # truncate to valid prefix
+    assert ledger.verify_chain()  # undetectable without anchor, honest
+    assert not ledger.verify_chain(anchor=anchor)
+    assert not ledger.verify_chain(expected_length=3)
+    assert not ledger.verify_chain(expected_head=anchor[1])
+
+
+def test_witness_verdict_exit_code_mismatch_fails():
+    assert witness_check(verdict="PASS", exit_code=1).status == "fail"
+    assert witness_check(verdict="BLOCK", exit_code=0).status == "fail"
+    assert witness_check(verdict="PASS", exit_code=0).status == "pass"
+    claim, _ = full_claim()
+    mismatched = WitnessGateAdapter(runner=lambda c: ("PASS", 1, "ok"))
+    assert mismatched.check(claim).status == "fail"
+    as_dict = WitnessGateAdapter(
+        runner=lambda c: {"verdict": "PASS", "exit_code": 1})
+    assert as_dict.check(claim).status == "fail"
+
+
+def test_budget_nan_and_inf_fail():
+    import math
+    policy = BudgetPolicyEnforcer(max_amount=10)
+    for amount in (math.nan, math.inf, -math.inf, -1, "5", True):
+        action = Action(id="a", actor="x", kind="payment",
+                        metadata={"amount": amount})
+        assert policy.check(action).status == "fail", amount

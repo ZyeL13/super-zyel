@@ -91,7 +91,8 @@ class EvidenceRef:
         return bool(_SHA256_RE.match(self.sha256 or ""))
 
     def verify(self, data: bytes) -> bool:
-        return (self.hash_well_formed
+        return (bool(data)
+                and self.hash_well_formed
                 and sha256_hex(data) == self.sha256
                 and len(data) == self.size_bytes)
 
@@ -154,16 +155,29 @@ class Verdict:
 
     def validate(self) -> list[str]:
         errors = []
-        if not self.claim_hash:
-            errors.append("claim_hash is required for traceability")
-        if not self.rationale.strip():
+        if not isinstance(self.outcome, Outcome):
+            errors.append("outcome must be an Outcome")
+        if not _SHA256_RE.match(self.claim_hash or ""):
+            errors.append("claim_hash must be a sha256 hex digest")
+        if not isinstance(self.rationale, str) or not self.rationale.strip():
             errors.append("rationale must not be empty")
+        if not all(isinstance(c, Check) for c in self.checks):
+            errors.append("checks must be Check objects")
+            return errors
         bad = [c for c in self.checks if c.status != "pass"]
         if bad and self.outcome is Outcome.ACCEPTED:
             errors.append(
                 "ACCEPTED is impossible with failed/missing checks")
         if self.outcome is Outcome.ACCEPTED and not self.checks:
             errors.append("ACCEPTED requires at least one passing check")
+        if self.outcome is Outcome.REJECTED and not any(
+                c.status == "fail" for c in self.checks):
+            errors.append("REJECTED requires at least one failed check")
+        if self.outcome is Outcome.NEEDS_EVIDENCE and (
+                not any(c.status == "missing" for c in self.checks)
+                or any(c.status == "fail" for c in self.checks)):
+            errors.append(
+                "NEEDS_EVIDENCE requires a missing check and no failures")
         return errors
 
     def to_dict(self) -> dict:

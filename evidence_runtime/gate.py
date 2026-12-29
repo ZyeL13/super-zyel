@@ -4,13 +4,41 @@ Semantics merged from receipt-agent.evaluate() and deadlock's verdict
 rules: missing evidence never becomes ACCEPTED; contradicted/tampered
 evidence is REJECTED; an LLM never decides (an arbiter may explain a
 verdict afterwards, it cannot override a deterministic check).
+
+Required evidence is canonical, defined by the runtime per claim type,
+never by the claimant. A claimant may only ADD recognised kinds on top
+of the canonical set; declaring less (or declaring nonsense kinds)
+never lowers the bar:
+
+    tests_pass        -> test_report
+    bug_fixed         -> commit + test_report
+    shipped           -> commit
+    action_done       -> at least one recognised evidence kind
+    skill_improvement -> eval_report
+
+Unrecognised evidence kinds satisfy nothing and fail the gate, as do
+empty evidence bytes and duplicate evidence ids.
 """
 from __future__ import annotations
 
 from .schema import Check, Claim, Outcome, Verdict, now_iso
 
-# Claim types carried over from receipt-agent; extend via `known_types`.
+# Claim types carried over from receipt-agent; extend via `known_types`
+# only together with a canonical requirement entry below.
 DEFAULT_CLAIM_TYPES = ("tests_pass", "bug_fixed", "shipped", "action_done")
+
+CANONICAL_REQUIRED_EVIDENCE: dict[str, tuple[str, ...]] = {
+    "tests_pass": ("test_report",),
+    "bug_fixed": ("commit", "test_report"),
+    "shipped": ("commit",),
+    "action_done": (),  # special: at least one recognised kind, below
+    "skill_improvement": ("eval_report",),
+}
+
+RECOGNISED_EVIDENCE_KINDS = frozenset({
+    "commit", "test_report", "eval_report", "market_snapshot",
+    "witness_report",
+})
 
 
 def evaluate(claim: Claim,
@@ -28,31 +56,64 @@ def evaluate(claim: Claim,
     """
     checks: list[Check] = []
 
-    if claim.claim_type not in known_types:
+    if (claim.claim_type not in known_types
+            or claim.claim_type not in CANONICAL_REQUIRED_EVIDENCE):
         checks.append(Check("claim_type", "fail",
                             f"unknown claim type: {claim.claim_type}"))
         return _verdict(claim, checks, decided_at)
 
-    if not claim.required_evidence:
-        checks.append(Check("required_evidence", "missing",
-                            "claim declares no required evidence; "
-                            "nothing to verify against"))
+    canonical = CANONICAL_REQUIRED_EVIDENCE[claim.claim_type]
+    declared = tuple(claim.required_evidence or ())
+    # Claimant-declared kinds may only add recognised requirements.
+    required = list(canonical)
+    for kind in declared:
+        if kind not in RECOGNISED_EVIDENCE_KINDS:
+            checks.append(Check(
+                f"required_evidence:{kind}", "fail",
+                f"unrecognised evidence kind declared: {kind!r}; "
+                f"requirements are canonical, not claimant-defined"))
+        elif kind not in required:
+            required.append(kind)
+
     present = claim.evidence_kinds()
-    for kind in claim.required_evidence:
+    for kind in required:
         if kind in present:
             checks.append(Check(f"evidence:{kind}", "pass",
                                 f"{kind} evidence attached"))
         else:
             checks.append(Check(f"evidence:{kind}", "missing",
                                 f"no {kind} evidence attached"))
+    if claim.claim_type == "action_done" and not required:
+        if present & RECOGNISED_EVIDENCE_KINDS:
+            checks.append(Check("evidence:any", "pass",
+                                "recognised evidence attached"))
+        else:
+            checks.append(Check(
+                "evidence:any", "missing",
+                "action_done requires at least one recognised "
+                "evidence kind"))
 
+    seen_ids: set[str] = set()
     data = evidence_data or {}
     for ref in claim.evidence:
-        if not ref.hash_well_formed:
+        if ref.id in seen_ids:
+            checks.append(Check(f"integrity:{ref.id}", "fail",
+                                "duplicate evidence id"))
+            continue
+        seen_ids.add(ref.id)
+        if ref.kind not in RECOGNISED_EVIDENCE_KINDS:
+            checks.append(Check(
+                f"integrity:{ref.id}", "fail",
+                f"unrecognised evidence kind: {ref.kind!r}"))
+        elif not ref.hash_well_formed:
             checks.append(Check(f"integrity:{ref.id}", "fail",
                                 "malformed sha256 commitment"))
         elif ref.id in data:
-            if ref.verify(data[ref.id]):
+            blob = data[ref.id]
+            if not isinstance(blob, (bytes, bytearray)) or not blob:
+                checks.append(Check(f"integrity:{ref.id}", "fail",
+                                    "empty evidence bytes prove nothing"))
+            elif ref.verify(bytes(blob)):
                 checks.append(Check(f"integrity:{ref.id}", "pass",
                                     "bytes match hash commitment"))
             else:

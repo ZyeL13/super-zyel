@@ -30,17 +30,35 @@ _WITNESS_EXIT = {0: "PASS", 2: "REVIEW", 1: "BLOCK"}
 def witness_check(verdict: str | None = None,
                   exit_code: int | None = None,
                   detail: str = "") -> Check:
-    """Map a witness result to a Check, fail-closed on anything odd."""
-    if verdict is None and exit_code is not None:
-        verdict = _WITNESS_EXIT.get(exit_code)
-    status = _WITNESS_MAP.get(str(verdict).upper()) if verdict else None
-    if status is None:
+    """Map a witness result to a Check, fail-closed on anything odd.
+
+    Verdict and exit code must AGREE when both are supplied: a PASS
+    riding on exit_code=1 (or any mismatched/unknown combination) is
+    a fail, never a pass. Neither signal overrides the other.
+    """
+    norm = verdict.upper() if isinstance(verdict, str) else None
+    if verdict is not None and norm not in _WITNESS_MAP:
         return Check("witness", "fail",
-                     f"unrecognised witness result "
-                     f"(verdict={verdict!r}, exit_code={exit_code!r}); "
+                     f"unrecognised witness verdict {verdict!r}; "
                      f"fail-closed")
-    return Check("witness", status,
-                 detail or f"witness verdict {str(verdict).upper()}")
+    if exit_code is not None:
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int) \
+                or exit_code not in _WITNESS_EXIT:
+            return Check("witness", "fail",
+                         f"unrecognised witness exit_code "
+                         f"{exit_code!r}; fail-closed")
+        implied = _WITNESS_EXIT[exit_code]
+        if norm is not None and norm != implied:
+            return Check("witness", "fail",
+                         f"witness verdict {norm} disagrees with "
+                         f"exit_code {exit_code} ({implied}); "
+                         f"fail-closed")
+        norm = implied
+    if norm is None:
+        return Check("witness", "fail",
+                     "no witness verdict or exit_code; fail-closed")
+    return Check("witness", _WITNESS_MAP[norm],
+                 detail or f"witness verdict {norm}")
 
 
 class WitnessGateAdapter:
@@ -62,7 +80,17 @@ class WitnessGateAdapter:
             return Check("witness", "missing",
                          "witness gate not configured")
         try:
-            verdict, detail = self._runner(claim)
+            result = self._runner(claim)
+            if isinstance(result, dict):
+                return witness_check(
+                    verdict=result.get("verdict"),
+                    exit_code=result.get("exit_code"),
+                    detail=result.get("detail", ""))
+            if len(result) == 3:
+                verdict, exit_code, detail = result
+                return witness_check(verdict=verdict,
+                                     exit_code=exit_code, detail=detail)
+            verdict, detail = result
         except Exception as exc:  # infra error => BLOCK, witness rule
             return Check("witness", "fail", f"witness runner error: {exc}")
         return witness_check(verdict=verdict, detail=detail)

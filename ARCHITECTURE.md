@@ -1,0 +1,107 @@
+# Architecture — where super-zyel sits
+
+super-zyel is not an AGI and does not claim to be one. This document maps
+the project against the seven components a general cognitive system would
+need, with an honest status for each: **present**, **embryo**, or **absent**.
+It exists so the direction stays locked to evidence, not to ambition.
+
+Strategy in one line: **rent the brain, own everything around it.** The
+cognitive core (a frontier LLM) is a commodity that gets cheaper every
+year. What a solo builder can actually own is the layer around it: memory,
+verification, evidence, permissions, audit, and a learning loop that cannot
+run without proof.
+
+## The seven components
+
+### 1. Cognitive architecture — ABSENT (rented)
+
+Understanding new problems, forming abstractions, reasoning across domains
+without templates. super-zyel has none of this and will not grow it by
+stacking Python modules. It comes from whichever LLM is plugged in, and
+the runtime is deliberately model-agnostic: no LLM sits in the verdict
+path, so swapping the brain never changes what counts as proven.
+
+### 2. World model — ABSENT
+
+A causal model of how the world works: predicting consequences, testing
+predictions against reality. Not present. The closest relatives in the
+wider portfolio are domain-specific evidence producers (market data,
+exit sizing), which observe slices of reality deterministically but do
+not model it. A general world model is out of scope until there is a
+concrete experiment that needs one.
+
+### 3. Continual learning — EMBRYO
+
+Learning new capability without retraining from zero, without forgetting
+what already works. Present in miniature: the self-improvement loop
+(`evidence_runtime/self_improve.py`). A proposed skill patch is a claim;
+before/after eval evidence decides; regression is rejected; nothing
+applies without explicit human approval; every accepted change leaves a
+hash-chained receipt. What is missing: automatic weakness detection,
+eval suites per skill, and any learning that is not a discrete,
+human-approved patch.
+
+### 4. Reasoning & planning — ABSENT (rented, gated)
+
+Multi-step strategy, evaluating alternatives, replanning when conditions
+change. The reasoning is rented from the LLM. What super-zyel adds is the
+gate around it: a plan's steps can be filed as claims, each step's
+completion needs evidence, and a step without evidence is
+`NEEDS_EVIDENCE`, never silently done.
+
+### 5. Memory architecture — EMBRYO (2 of 4)
+
+- **Episodic** — present: the hash-chained receipt ledger is an
+  append-only, tamper-evident record of what was claimed, proven, and
+  decided.
+- **Procedural** — present: the curated skills registry (`skills/`),
+  versioned and hash-verified. The big archive library stays in the
+  separate `zskills` repo; only curated own skills enter here.
+- **Semantic** — absent: no knowledge store yet. When it comes, entries
+  should carry provenance and evidence refs, not bare facts.
+- **Working** — absent as a component: context is whatever the host
+  agent holds. A bounded, explicit working-memory format is future work.
+
+### 6. Metacognition — EMBRYO, and the differentiator
+
+Knowing what you do not know. Most agents hallucinate with confidence;
+this runtime has a first-class verdict for calibrated ignorance:
+`NEEDS_EVIDENCE`. Missing or unverifiable evidence never becomes
+`ACCEPTED`, objections must reference evidence to be admitted, and
+disputes are capped and recorded. Missing: numeric confidence
+calibration, contradiction detection across claims, and self-critique
+that feeds the learning loop automatically.
+
+### 7. Grounded agency — EMBRYO
+
+Acting in an environment and learning from outcomes. The runtime itself
+does not act; adapters are the boundary (`EvidenceProducer`,
+`PolicyEnforcer`, witness gate). Consumer systems (editorial engines,
+market tools, spending-policy adapters) act; super-zyel judges their
+claims and records the receipts. Closing the loop — outcomes flowing
+back as eval evidence for skill patches — is the next real step.
+
+## Trust & safety layer — PRESENT
+
+Verification, evidence, permissions, audit. This is the core that exists
+today and is tested: deterministic fail-closed gate, three verdicts,
+hash-chained receipts, human approval for self-modification, no LLM in
+the verdict path. Everything above is built outward from this layer,
+never instead of it.
+
+## The experiment that matters
+
+Do not chase "AGI". Run one transfer experiment and prove it with the
+runtime's own gate:
+
+1. Take one capability the system demonstrably has in one domain
+   (claim verification against GitHub evidence).
+2. Apply the same skill, unchanged in structure, to a different domain
+   (for example bounty-report claims or market claims).
+3. Measure before/after with an eval set the skill was not tuned on.
+4. File the result as a claim. `ACCEPTED` only if the evidence holds.
+
+Learning one capability, transferring it, and proving the transfer is
+worth more than another agent framework. Until that experiment passes,
+super-zyel is exactly what the README says: an evidence-first runtime
+with a self-improvement loop — no more, and no less.

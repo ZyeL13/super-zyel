@@ -1,121 +1,61 @@
-# super-zyel — no receipt, no claim
+# super-zyel
 
-Zyel's super agent, built evidence-first. Its core is
-**evidence-runtime**: every agent action carries evidence,
-passes a deterministic **fail-closed gate**, and leaves a
-**hash-chained receipt**. Exactly three verdicts — `ACCEPTED`,
-`REJECTED`, `NEEDS_EVIDENCE` — and no LLM anywhere in the verdict path
-(an arbiter may explain a verdict afterwards; it cannot override a
-deterministic check).
+## No receipt, no claim.
+
+Pernah nggak, agent bilang "beres, bug-nya udah gue fix, tesnya hijau semua", terus pas dicek ternyata... nggak ada buktinya sama sekali? Commit-nya nggak ada, CI-nya nggak jalan, atau yang lebih parah, dia ngarang dengan penuh percaya diri.
+
+Gue capek sama itu. Jadi gue bikin super-zyel.
+
+Idenya sederhana banget sebenernya: **kalau agent ngaku sesuatu beres, dia harus bawa bukti.** Bukan cerita, bukan penjelasan meyakinkan, tapi bukti beneran yang bisa dicek ulang. Nggak ada bukti, ya nggak usah ngaku.
+
+## Cara kerjanya
+
+Setiap klaim agent masuk ke sebuah gate. Gate ini galak dan nggak bisa dinego:
+
+- Bukti lengkap dan semua check lolos, klaimnya **ACCEPTED**.
+- Ada bukti yang gagal atau ternyata dipalsukan, **REJECTED**. Selesai.
+- Buktinya kurang atau nggak bisa diverifikasi, **NEEDS_EVIDENCE**. Ini bagian favorit gue, karena kebanyakan agent nggak punya mode ini. Mereka nggak tahu, tapi tetap jawab seolah tahu. Di sini, nggak tahu itu jawaban yang sah.
+
+Yang mutusin bukan LLM. Nggak ada model yang menilai "kayaknya ini bener deh" di jalur verdict. Semuanya deterministik: hash bukti dicek, check dihitung, selesai. LLM boleh bantu jelasin hasil akhirnya, tapi dia nggak bisa mengubah keputusan gate.
+
+Terus setiap keputusan dicatat sebagai receipt yang dirantai pakai hash. Jadi riwayatnya nggak bisa diedit diam-diam belakangan. Kalau ada yang ngutak-atik catatan lama, rantainya putus dan ketahuan.
+
+Mau lihat langsung?
 
 ```bash
-python3 -m evidence_runtime               # claim demo
-python3 -m evidence_runtime improve-demo  # self-improvement loop demo
-python3 -m pytest                         # test suite
+python3 -m evidence_runtime               # demo klaim + gate + receipt
+python3 -m evidence_runtime improve-demo  # demo loop self-improvement
+python3 -m pytest                         # 31 tes
 ```
 
-Stdlib only, Python ≥ 3.11.
+Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
 
-## Architecture
+## Terus dia bisa memperbaiki dirinya sendiri?
 
-```
-agent ──Claim(Action + required evidence kinds)──► gate.evaluate()
-EvidenceProducer ──EvidenceRef (sha256 commitment)──►   │
-WitnessGateAdapter ──Check (PASS/REVIEW/BLOCK)──────►   ├─ any fail    → REJECTED
-PolicyEnforcer ──────Check (budget/allowlist)───────►   ├─ any missing → NEEDS_EVIDENCE
-                                                        └─ all pass    → ACCEPTED
-Verdict ──► ReceiptLedger (hash-chained, tamper-evident)
-Dispute: objections must reference known evidence, rounds capped at 3
-```
+Bisa, tapi dengan aturan yang sama: **harus bawa bukti.**
 
-- `evidence_runtime/schema.py` — `Action`, `Claim`, `EvidenceRef`,
-  `Check`, `Verdict`, `Receipt`, `Dispute`/`Objection`.
-- `evidence_runtime/gate.py` — the fail-closed gate. Missing or
-  unverifiable evidence is never `ACCEPTED`; tampered evidence
-  (bytes ≠ hash commitment) is `REJECTED`.
-- `evidence_runtime/ledger.py` — append-only hash-chained receipts;
-  editing or removing history breaks `verify_chain()`.
-- `evidence_runtime/witness_adapter.py` — thin adapter/interface for
-  the witness PR gate (see below).
-- `evidence_runtime/adapters.py` — `EvidenceProducer` and
-  `PolicyEnforcer` interfaces plus thin examples.
-- `evidence_runtime/cli.py` — the demo flows.
-- `evidence_runtime/self_improve.py` — the self-improvement loop
-  (below).
-- `skills/` — curated own skills + hash registry (see
-  `skills/README.md`). The big archive library stays in zskills; it
-  is not imported wholesale.
+Super-zyel boleh ngusulin perubahan ke skill-nya sendiri. Tapi usulan itu diperlakukan kayak klaim biasa. Dia harus lampirkan hasil eval sebelum dan sesudah patch. Kalau nggak ada eval, NEEDS_EVIDENCE. Kalau hasilnya malah lebih jelek, REJECTED. Kalau membaik dan semua check lolos, ACCEPTED, tapi tetap belum diterapkan.
 
-## Self-improvement
+Kenapa? Karena skill itu instruksi yang bakal diikuti agent, jadi perlakuannya harus kayak kode. Penerapan terakhir tetap butuh approve manusia secara eksplisit. Nggak ada jalur auto-apply. Agent yang bisa mengubah dirinya sendiri diam-diam itu bukan fitur, itu masalah.
 
-Super-zyel may propose changes to its own skills, but a skill patch
-is a claim, judged by the same fail-closed gate as everything else.
-Skills are instructions the agent will follow, so they are treated
-like code: audited, versioned, hash-registered — never auto-applied.
+## Ini gabungan dari mana?
 
-```
-agent weakness ──► SkillPatchProposal (rationale + proposed SKILL.md)
-                   + eval evidence {metric, before, after, n} hashed
-                        │
-                   gate.evaluate()
-                        ├─ no eval evidence     → NEEDS_EVIDENCE
-                        ├─ regression / base-hash drift /
-                        │  tampered evidence    → REJECTED
-                        └─ improvement, checks pass → ACCEPTED
-                                                        │
-                              explicit human approval ──┤ (required;
-                              no auto-apply path)       ▼
-                   apply: write SKILL.md, bump version, update
-                   registry hash, append hash-chained receipt
-```
+Super-zyel bukan proyek yang lahir dari nol. Ini hasil gue bersih-bersih repo sendiri, terus sadar tiga proyek lama gue ternyata kepingan puzzle yang sama:
 
-`ACCEPTED` means "the evidence supports this patch", not "applied".
-`apply_proposal()` refuses without `human_approved=True`, refuses a
-non-ACCEPTED verdict, and refuses if the skill drifted from the
-proposal's base hash since evaluation. Run it:
-`python3 -m evidence_runtime improve-demo` (on a scratch copy; the
-committed skill is never mutated by the demo).
+- **deadlock**, proyek sengketa antar agent. Dari sini datang verdict tiga arah dan aturan "ACCEPTED itu mustahil kalau ada check yang gagal".
+- **receipt-agent**, agent yang tugasnya mengaudit klaim agent lain. Dari sini datang model check dan ledger receipt-nya.
+- **witness**, gate fail-closed buat PR. Dia nggak gue copy masuk, dia nyambung lewat adapter sebagai penjaga sebelum dan sesudah aksi.
 
-## What merged from where
+Modul lain kayak market-atlas atau policy spending nggak gue lebur kodenya. Mereka nyambung lewat interface kecil sebagai penghasil bukti atau penegak policy. Beda bahasa, beda repo, nggak masalah, yang penting kontrak buktinya sama.
 
-This is a merge of three of ZyeL13's Python/MIT repos, adapted rather
-than copied wholesale:
+Yang sengaja tetap pisah: **sq-alpha** berdiri sendiri, **grass** itu bahasa pemrograman, proyek lain lagi. Nggak semua hal harus dilebur jadi satu.
 
-| Source repo | What it contributed |
-|---|---|
-| **deadlock** (dispute/arbiter) | Three-outcome verdict semantics, "ACCEPTED impossible with failed checks", reproducibility hash, evidence integrity fields (sha256/size/source), hash-chained audit trail, evidence-referenced objections with a round cap |
-| **receipt-agent** (claim audit) | `Check(name, pass\|fail\|missing)` model, claim types (`tests_pass`/`bug_fixed`/`shipped`), fail-closed `evaluate()` shape, canonical JSON + sha256 helpers, hash-chained receipt ledger |
-| **witness** (fail-closed PR gate) | Gate philosophy (infra/policy error = BLOCK, never PASS) and the PASS/REVIEW/BLOCK → pass/missing/fail mapping in `witness_adapter.py`. Witness itself is **not** copied in; it plugs in as the pre/post-action gate through the adapter interface (subprocess `witness verify`, report digest as an `EvidenceRef`) |
+## Status jujur
 
-Note: deadlock/receipt-agent spelled the third verdict
-`NEEDS EVIDENCE`; the canonical value here is `NEEDS_EVIDENCE`.
+Ini bukan AGI, dan gue nggak akan ngaku-ngaku itu. Otaknya masih disewa dari LLM. Yang gue bangun dan gue miliki adalah lapisan di sekelilingnya: memori, gate, bukti, audit, dan loop belajar yang nggak bisa jalan tanpa pembuktian.
 
-## Module adapters (not merged code)
+Peta lengkapnya, termasuk komponen mana yang sudah ada, mana yang baru embrio, dan mana yang belum ada sama sekali, gue tulis apa adanya di [ARCHITECTURE.md](ARCHITECTURE.md). Rencana migrasi repo asalnya ada di [MIGRATION.md](MIGRATION.md).
 
-TypeScript/Solidity/Aiken codebases stay in their own repos and plug
-in through two narrow interfaces (JSON/CLI/HTTP across languages);
-the runtime never imports them:
+## Lisensi
 
-- **`EvidenceProducer`** — market-atlas / exit-protocol style: turns
-  external state into hashed `EvidenceRef`s. Example included:
-  `MarketSnapshotProducer`, `StaticEvidenceProducer`.
-- **`PolicyEnforcer`** — agentmeter / sentinel-wallet style: budget +
-  allowlist as a deterministic pre-flight check. Example included:
-  `BudgetPolicyEnforcer`. The on-chain validator stays the authority;
-  the enforcer can only refuse earlier, never authorise what the
-  validator would reject.
-
-## What stays separate
-
-- **sq-alpha** — standalone by zyel's decision; not merged, not a
-  consumer dependency.
-- **grass** — a programming language; separate project entirely.
-- **x (x-alpha)** — a consumer application; it may call the runtime
-  later, the runtime never imports it.
-- **market-atlas** — still actively upgraded; evidence producer via
-  adapter only (see `MIGRATION.md`).
-
-## License
-
-MIT. See `LICENSE`. Migration/cleanup plan for the original repos:
-`MIGRATION.md`.
+MIT. Pakai, fork, oprek, silakan. Cuma satu permintaan: kalau agent lo ngaku beres, minta buktinya.

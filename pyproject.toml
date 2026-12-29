@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "evidence-runtime"
+version = "0.1.0"
+description = "Evidence-first agent runtime: actions carry evidence, pass a fail-closed gate, and leave a hash-chained receipt. No LLM in the verdict path."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "ZyeL13" }]
+
+[project.scripts]
+evidence-runtime = "evidence_runtime.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["evidence_runtime*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

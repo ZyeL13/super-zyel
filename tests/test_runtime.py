@@ -8,7 +8,8 @@ from evidence_runtime import (Action, BudgetPolicyEnforcer, Check, Claim,
 from evidence_runtime.cli import run_demo
 
 T0 = "2026-12-29T00:00:00+00:00"
-BLOBS = {"commit": b"commit abc123", "test_report": b"42 passed"}
+BLOBS = {"commit": b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         "test_report": b'{"passed": 42, "failed": 0, "total": 42}'}
 
 
 def make_claim(evidence=None, claim_type="tests_pass",
@@ -82,7 +83,7 @@ def test_gate_unverified_bytes_never_accepted():
 
 def test_gate_tampered_evidence_rejected():
     claim, data = full_claim()
-    data["github:test_report"] = b"42 passed (edited)"
+    data["github:test_report"] = b'{"passed": 43, "failed": 0}'
     assert evaluate(claim, data).outcome is Outcome.REJECTED
 
 
@@ -197,7 +198,8 @@ def test_budget_policy_enforcer():
 
 
 def test_market_snapshot_producer():
-    producer = MarketSnapshotProducer({"pool": "P1", "volume_24h": 123})
+    producer = MarketSnapshotProducer({"pool": "P1", "price": 1.5,
+                            "volume_24h": 123, "liquidity_usd": 456})
     claim = make_claim(claim_type="action_done",
                        required=("market_snapshot",))
     claim.evidence = producer.produce(claim)
@@ -225,9 +227,9 @@ def test_gate_banana_evidence_never_accepts():
 def test_gate_claimant_cannot_lower_canonical_requirements():
     # tests_pass with only a commit: canonical test_report still owed.
     ref = EvidenceRef.from_bytes(id="c", kind="commit", source="gh",
-                                 data=b"abc")
+                                 data=b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     claim = make_claim(evidence=[ref], required=("commit",))
-    assert evaluate(claim, {"c": b"abc"}).outcome is \
+    assert evaluate(claim, {"c": b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}).outcome is \
         Outcome.NEEDS_EVIDENCE
     # bug_fixed declaring nothing still owes commit + test_report.
     claim2 = make_claim(claim_type="bug_fixed", required=())

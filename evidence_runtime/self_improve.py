@@ -16,12 +16,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from .eval_runner import (RUNNER_ID, RUNNER_VERSION, EvalSuiteError,
-                          parse_suite, pass_rates, score_suite)
-from .gate import DEFAULT_CLAIM_TYPES, evaluate
+from .eval_runner import (MAX_CONTENT_CHARS, RUNNER_ID, RUNNER_VERSION,
+                          EvalSuiteError, parse_suite, pass_rates,
+                          score_suite)
+from .gate import DEFAULT_CLAIM_TYPES, evaluate, strict_json
 from .ledger import ReceiptLedger
 from .schema import (Action, Check, Claim, EvidenceRef, Outcome, Receipt,
                      Verdict, canonical, now_iso, sha256_hex)
@@ -29,6 +32,35 @@ from .schema import (Action, Check, Claim, EvidenceRef, Outcome, Receipt,
 CLAIM_TYPE = "skill_improvement"
 EVAL_KIND = "eval_report"
 MIN_EVAL_N = 5  # an eval on fewer samples proves nothing
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write via an O_EXCL temp file in the same directory + replace.
+
+    Predictable temp names (``x.tmp``) let a planted symlink redirect
+    the write outside the skills root; an O_EXCL temp created by
+    tempfile cannot be pre-planted, and a symlinked target is refused
+    outright. The temp is cleaned up on any failure."""
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                    prefix=".tmp-", suffix=".part")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.is_symlink():
+            raise ValueError(f"refusing to write through symlink: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 @dataclass
@@ -106,17 +138,47 @@ class SkillRegistry:
 
     def load(self) -> None:
         self._guard_registry_file()
-        data = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        try:
+            data = strict_json(self.registry_path.read_bytes())
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError(f"malformed registry.json: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(
+                data.get("skills"), list):
+            raise ValueError("registry.json needs a skills list")
         entries: dict[str, SkillEntry] = {}
         seen_paths: dict[Path, str] = {}
+        allowed = {"name", "version", "path", "sha256", "provenance",
+                   "status", "eval_path", "eval_sha256"}
         for raw_entry in data["skills"]:
+            if not isinstance(raw_entry, dict) or \
+                    not set(raw_entry) <= allowed:
+                raise ValueError(
+                    f"malformed registry entry: {raw_entry!r}")
             try:
                 entry = SkillEntry(**raw_entry)
             except TypeError as exc:
                 raise ValueError(f"malformed registry entry: {exc}") from exc
+            for fname in ("name", "version", "path", "sha256",
+                          "provenance", "status"):
+                value = getattr(entry, fname)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(
+                        f"registry entry {fname} must be a non-empty "
+                        f"string: {value!r}")
+            if not _SHA256_RE.match(entry.sha256):
+                raise ValueError(
+                    f"registry sha256 must be 64-hex: {entry.name}")
+            if entry.provenance not in ("own", "curated", "external"):
+                raise ValueError(
+                    f"registry provenance invalid: {entry.provenance!r}")
             if entry.name in entries:
                 raise ValueError(
                     f"duplicate skill name in registry: {entry.name}")
+            for rel in (entry.path, entry.eval_path):
+                if rel is not None and PurePosixPath(
+                        rel.replace("\\", "/")).as_posix() == "registry.json":
+                    raise ValueError(
+                        "registry path may not be registry.json itself")
             resolved = self._guarded_path(entry).resolve()
             if resolved in seen_paths:
                 raise ValueError(
@@ -128,6 +190,11 @@ class SkillRegistry:
                     f"eval_path and eval_sha256 must come together: "
                     f"{entry.name}")
             if entry.eval_path is not None:
+                if not isinstance(entry.eval_path, str) or \
+                        not isinstance(entry.eval_sha256, str) or \
+                        not _SHA256_RE.match(entry.eval_sha256):
+                    raise ValueError(
+                        f"eval_path/eval_sha256 malformed: {entry.name}")
                 eval_resolved = self._guarded_rel_path(
                     entry.eval_path).resolve()
                 if eval_resolved in seen_paths:
@@ -141,12 +208,12 @@ class SkillRegistry:
         self._guard_registry_file()
         data = {"skills": [self.entries[k].to_dict()
                            for k in sorted(self.entries)]}
-        tmp = self.registry_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n",
-                       encoding="utf-8")
-        os.replace(tmp, self.registry_path)
+        _atomic_write(self.registry_path,
+                      (json.dumps(data, indent=2) + "\n").encode())
 
-    def get(self, name: str) -> SkillEntry | None:
+    def get(self, name) -> SkillEntry | None:
+        if not isinstance(name, str):
+            return None
         return self.entries.get(name)
 
     def skill_bytes(self, entry: SkillEntry) -> bytes:
@@ -191,6 +258,8 @@ def make_eval_evidence(eval_report: dict, *, evidence_id: str,
                        ) -> tuple[EvidenceRef, bytes]:
     """Hash an eval report {metric, before, after, higher_is_better, n}
     into an EvidenceRef plus the canonical bytes to re-hash against."""
+    if not isinstance(eval_report, dict):
+        raise ValueError("eval_report must be a dict")
     data = canonical(eval_report).encode("utf-8")
     ref = EvidenceRef.from_bytes(
         id=evidence_id, kind=EVAL_KIND, source=source, data=data,
@@ -308,8 +377,11 @@ def _runner_error(registry, entry, proposal, report) -> str | None:
             or report.get("after") != after:
         return ("reported before/after/n do not recompute from "
                 "per-case results")
-    base = registry.skill_bytes(entry).decode("utf-8")
-    rescored = score_suite(suite, base, proposal.proposed_content)
+    try:
+        base = registry.skill_bytes(entry).decode("utf-8")
+        rescored = score_suite(suite, base, proposal.proposed_content)
+    except (ValueError, UnicodeDecodeError, OSError) as exc:
+        return f"re-scoring against registered suite failed: {exc}"
     if rescored != results:
         return ("per-case results do not match re-scoring base and "
                 "proposed content against the registered suite")
@@ -326,17 +398,25 @@ def _eval_check(proposal: SkillPatchProposal, registry=None,
     if proposal.eval_evidence is None or proposal.eval_data is None:
         return Check("eval:improvement", "missing",
                      "no eval evidence attached")
+    if not isinstance(proposal.eval_evidence, EvidenceRef) or \
+            not isinstance(proposal.eval_data, (bytes, bytearray)):
+        return Check("eval:improvement", "fail",
+                     "eval evidence/data have wrong types")
     if sha256_hex(proposal.eval_data) != proposal.eval_evidence.sha256:
         return Check("eval:improvement", "fail",
                      "eval evidence bytes do not match their hash "
                      "commitment")
     try:
-        report = json.loads(proposal.eval_data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        report = strict_json(bytes(proposal.eval_data))
+    except (ValueError, UnicodeDecodeError):
         return Check("eval:improvement", "fail",
                      "eval evidence is not valid JSON")
-    if not isinstance(report, dict) or (
-            canonical(report).encode("utf-8") != proposal.eval_data):
+    try:
+        canonical_bytes = canonical(report).encode("utf-8")
+    except (TypeError, ValueError):
+        canonical_bytes = None
+    if not isinstance(report, dict) or canonical_bytes != bytes(
+            proposal.eval_data):
         return Check("eval:improvement", "fail",
                      "eval evidence is not the canonical eval report")
     if proposal.eval_report is not None and proposal.eval_report != report:
@@ -365,13 +445,17 @@ def _eval_check(proposal: SkillPatchProposal, registry=None,
                 or isinstance(after_raw, bool)
                 or not isinstance(before_raw, (int, float))
                 or not isinstance(after_raw, (int, float))
+                or (type(before_raw) is int
+                    and abs(before_raw) > 10 ** 308)
+                or (type(after_raw) is int
+                    and abs(after_raw) > 10 ** 308)
                 or isinstance(n_raw, bool)
                 or not isinstance(n_raw, int)
                 or not isinstance(higher, bool)
                 or not isinstance(metric, str) or not metric.strip()):
             raise ValueError("bad types")
         before, after, n = float(before_raw), float(after_raw), n_raw
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return Check("eval:improvement", "fail",
                      "eval report malformed: needs metric, before, "
                      "after, higher_is_better, n")
@@ -394,6 +478,32 @@ def _eval_check(proposal: SkillPatchProposal, registry=None,
                  f"{metric} improved {before} -> {after} (n={n})")
 
 
+def _proposal_type_errors(proposal) -> list[str]:
+    errors = []
+    if not isinstance(proposal, SkillPatchProposal):
+        return [f"proposal must be SkillPatchProposal, got "
+                f"{type(proposal).__name__}"]
+    for fname in ("id", "skill_name", "base_version", "base_sha256",
+                  "proposed_content", "rationale", "diff_summary",
+                  "actor", "created_at"):
+        if not isinstance(getattr(proposal, fname), str):
+            errors.append(f"proposal.{fname} must be a string")
+    if isinstance(proposal.proposed_content, str) and \
+            len(proposal.proposed_content) > MAX_CONTENT_CHARS:
+        errors.append(
+            f"proposed_content exceeds {MAX_CONTENT_CHARS} chars")
+    if proposal.eval_report is not None and \
+            not isinstance(proposal.eval_report, dict):
+        errors.append("proposal.eval_report must be a dict or None")
+    if proposal.eval_evidence is not None and \
+            not isinstance(proposal.eval_evidence, EvidenceRef):
+        errors.append("proposal.eval_evidence must be EvidenceRef or None")
+    if proposal.eval_data is not None and \
+            not isinstance(proposal.eval_data, (bytes, bytearray)):
+        errors.append("proposal.eval_data must be bytes or None")
+    return errors
+
+
 def evaluate_proposal(registry: SkillRegistry,
                       proposal: SkillPatchProposal,
                       decided_at: str | None = None) -> Verdict:
@@ -403,6 +513,25 @@ def evaluate_proposal(registry: SkillRegistry,
     mean "applied": apply_proposal still requires human approval.
     """
     checks: list[Check] = []
+    type_errors = _proposal_type_errors(proposal)
+    if type_errors:
+        # Fail closed with a REJECTED verdict, never a TypeError from
+        # deep inside hashing/comparison. The synthetic claim carries
+        # only stringified identifiers.
+        claim = Claim(
+            id=str(getattr(proposal, "id", "invalid"))[:100],
+            action=Action(id="ACT-invalid", actor="super-zyel",
+                          kind="skill_patch",
+                          description="malformed proposal"),
+            claim_type=CLAIM_TYPE,
+            statement="malformed skill patch proposal",
+            required_evidence=(EVAL_KIND,), evidence=[],
+            created_at=decided_at or now_iso())
+        return evaluate(
+            claim, extra_checks=[Check(
+                "proposal:types", "fail", "; ".join(type_errors))],
+            known_types=DEFAULT_CLAIM_TYPES + (CLAIM_TYPE,),
+            decided_at=decided_at)
     entry = registry.get(proposal.skill_name)
     if entry is None:
         checks.append(Check("skill:registered", "fail",
@@ -519,9 +648,7 @@ def apply_proposal(registry: SkillRegistry,
     receipts_before = len(getattr(ledger, "receipts", []))
     data = proposal.proposed_content.encode("utf-8")
     try:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, registry._guarded_path(entry))
+        _atomic_write(registry._guarded_path(entry), data)
         entry.version = _bump_patch(entry.version)
         entry.sha256 = sha256_hex(data)
         registry.save()
@@ -536,8 +663,8 @@ def apply_proposal(registry: SkillRegistry,
             pass
         entry.version, entry.sha256 = old_version, old_sha
         try:
-            path.write_bytes(old_bytes)
-            registry.registry_path.write_bytes(old_registry_bytes)
+            _atomic_write(path, old_bytes)
+            _atomic_write(registry.registry_path, old_registry_bytes)
         except Exception:
             pass
         raise

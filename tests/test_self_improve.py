@@ -7,7 +7,7 @@ import pytest
 
 from evidence_runtime.ledger import ReceiptLedger
 from evidence_runtime.schema import Outcome
-from evidence_runtime.schema import Check, Verdict
+from evidence_runtime.schema import Check, EvidenceRef, Verdict
 from evidence_runtime.eval_runner import TrustedEvalRunner
 from evidence_runtime.self_improve import (SkillEntry, SkillPatchProposal,
                                            SkillRegistry, apply_proposal,
@@ -298,14 +298,19 @@ def test_apply_rolls_back_when_ledger_fails(registry):
 
 
 def test_nan_eval_rejected(registry):
-    report = dict(IMPROVING, before=float("nan"))
-    p = proposal(registry, report=report)
-    assert evaluate_proposal(registry, p,
-                             decided_at=T0).outcome is Outcome.REJECTED
-    report2 = dict(IMPROVING, after=float("inf"))
-    p2 = proposal(registry, pid="IMP-002", report=report2)
-    assert evaluate_proposal(registry, p2,
-                             decided_at=T0).outcome is Outcome.REJECTED
+    # Hand-crafted bytes: canonical JSON refuses to even serialize
+    # NaN/Infinity, and the gate's strict parser rejects the literal.
+    for pid, literal in (("IMP-001", b"NaN"), ("IMP-002", b"Infinity")):
+        p = proposal(registry, report=IMPROVING)
+        data = p.eval_data.replace(b'"before":0.5', b'"before":' + literal)
+        assert data != p.eval_data
+        ref = EvidenceRef.from_bytes(id=f"eval:{pid}", kind="eval_report",
+                                     source="eval:forged", data=data,
+                                     captured_at=T0)
+        p.id, p.eval_evidence, p.eval_data = pid, ref, data
+        p.eval_report = None
+        assert evaluate_proposal(registry, p,
+                                 decided_at=T0).outcome is Outcome.REJECTED
 
 
 def _registry_with(tmp_path, entries):

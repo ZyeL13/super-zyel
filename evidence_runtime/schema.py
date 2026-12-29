@@ -26,7 +26,7 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 def canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False)
+                      ensure_ascii=False, allow_nan=False)
 
 
 def sha256_hex(data: bytes | str) -> str:
@@ -53,6 +53,10 @@ class Check:
     detail: str = ""
 
     def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("check name must be a non-empty string")
+        if not isinstance(self.detail, str):
+            raise ValueError("check detail must be a string")
         if self.status not in ("pass", "fail", "missing"):
             raise ValueError(f"invalid check status: {self.status!r}")
 
@@ -88,12 +92,14 @@ class EvidenceRef:
 
     @property
     def hash_well_formed(self) -> bool:
-        return bool(_SHA256_RE.match(self.sha256 or ""))
+        return isinstance(self.sha256, str) and bool(
+            _SHA256_RE.match(self.sha256))
 
     def verify(self, data: bytes) -> bool:
-        return (bool(data)
+        return (isinstance(data, (bytes, bytearray)) and bool(data)
                 and self.hash_well_formed
-                and sha256_hex(data) == self.sha256
+                and type(self.size_bytes) is int
+                and sha256_hex(bytes(data)) == self.sha256
                 and len(data) == self.size_bytes)
 
     def to_dict(self) -> dict:
@@ -152,13 +158,28 @@ class Verdict:
     evidence_refs: list[str] = field(default_factory=list)
     rationale: str = ""
     decided_at: str = field(default_factory=now_iso)
+    # HMAC by the gate over reproducibility_hash(); empty on any
+    # verdict the gate did not produce. Excluded from to_dict /
+    # reproducibility_hash (it signs that hash).
+    signature: str = ""
 
     def validate(self) -> list[str]:
         errors = []
         if not isinstance(self.outcome, Outcome):
             errors.append("outcome must be an Outcome")
-        if not _SHA256_RE.match(self.claim_hash or ""):
+        if not isinstance(self.claim_id, str) or not self.claim_id:
+            errors.append("claim_id must be a non-empty string")
+        if not isinstance(self.claim_hash, str) or not _SHA256_RE.match(
+                self.claim_hash):
             errors.append("claim_hash must be a sha256 hex digest")
+        if not isinstance(self.checks, list):
+            errors.append("checks must be a list")
+            return errors
+        if not isinstance(self.evidence_refs, list) or not all(
+                isinstance(r, str) for r in self.evidence_refs):
+            errors.append("evidence_refs must be a list of strings")
+        if not isinstance(self.signature, str):
+            errors.append("signature must be a string")
         if not isinstance(self.rationale, str) or not self.rationale.strip():
             errors.append("rationale must not be empty")
         if not all(isinstance(c, Check) for c in self.checks):
@@ -248,6 +269,9 @@ class Dispute:
     def raise_objection(self, by: str, statement: str,
                         evidence_refs: list[str],
                         known_evidence_ids: set[str]) -> Objection:
+        if not isinstance(evidence_refs, (list, tuple)) or not all(
+                isinstance(r, str) for r in evidence_refs):
+            raise ValueError("evidence_refs must be a list of strings")
         if not evidence_refs:
             raise ValueError(
                 "objection must reference evidence; "

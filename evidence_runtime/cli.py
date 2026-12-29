@@ -44,8 +44,9 @@ def _claim(evidence) -> Claim:
 def run_demo(out=print) -> int:
     ledger = ReceiptLedger()
     producer = StaticEvidenceProducer(
-        "github", {"commit": b"commit abc123 exists on main",
-                   "test_report": b"pytest: 42 passed"},
+        "github", {"commit": b"9f2c4a1b8e7d6c5a4b3a291807f6e5d4c3b2a190",
+                   "test_report": b'{"passed": 42, "failed": 0, '
+                                  b'"total": 42}'},
         source="github:ZyeL13/example")
     witness = WitnessGateAdapter(
         runner=lambda claim: ("PASS", "diff respects base contract"))

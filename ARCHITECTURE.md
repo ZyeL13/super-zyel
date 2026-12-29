@@ -93,8 +93,21 @@ back as eval evidence for skill patches — is the next real step.
 Verification, evidence, permissions, audit. This is the core that exists
 today and is tested: deterministic fail-closed gate, three verdicts,
 hash-chained receipts, human approval for self-modification, no LLM in
-the verdict path. Everything above is built outward from this layer,
-never instead of it.
+the verdict path. Evidence content is schema-validated per kind (a
+failed test report or a BLOCK witness report is not evidence for the
+opposite claim), verdicts are HMAC-signed by the gate so the ledger
+refuses verdict objects from anywhere else, and eval suites are
+compute-bounded (catastrophic regex shapes are refused at parse time,
+since Python's ``re`` has no timeout). Everything above is built
+outward from this layer, never instead of it.
+
+Honest limits of this layer: schema validation proves evidence is
+well-formed and self-consistent, not that the producer told the truth
+(a fabricated but well-formed test report still passes; authenticity
+needs trusted producers, like the eval runner, per kind). The verdict
+signing key is per-process, so verdicts cannot be recorded by a
+different process than the one that produced them. Code that can call
+the gate in-process is inside the trust boundary by definition.
 
 ## The experiment that matters
 

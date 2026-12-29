@@ -26,7 +26,7 @@ Mau lihat langsung?
 python3 -m evidence_runtime               # demo klaim + gate + receipt
 python3 -m evidence_runtime improve-demo  # demo loop self-improvement
 python3 -m evidence_runtime eval          # jalanin eval suite skill
-python3 -m pytest                         # 60 tes
+python3 -m pytest                         # 116 tes
 ```
 
 Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.

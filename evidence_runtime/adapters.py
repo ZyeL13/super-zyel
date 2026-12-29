@@ -47,8 +47,12 @@ class StaticEvidenceProducer:
 
     def __init__(self, name: str, blobs: dict[str, bytes],
                  source: str = "static"):
+        if not isinstance(blobs, dict) or not all(
+                isinstance(k, str) and isinstance(v, (bytes, bytearray))
+                for k, v in blobs.items()):
+            raise ValueError("blobs must be a dict of str -> bytes")
         self.name = name
-        self._blobs = blobs
+        self._blobs = {k: bytes(v) for k, v in blobs.items()}
         self._source = source
 
     def produce(self, claim: Claim) -> list[EvidenceRef]:
@@ -75,6 +79,8 @@ class MarketSnapshotProducer:
     name = "market-snapshot"
 
     def __init__(self, snapshot: dict, source: str = "market-atlas"):
+        if not isinstance(snapshot, dict):
+            raise ValueError("snapshot must be a dict")
         self._snapshot = snapshot
         self._source = source
 
@@ -91,6 +97,14 @@ class MarketSnapshotProducer:
         return {"market-snapshot:1": canonical(self._snapshot).encode()}
 
 
+def _finite_non_negative(value) -> bool:
+    # math.isfinite(10**400) raises OverflowError; magnitude-check
+    # ints before any float conversion.
+    if type(value) is int:
+        return 0 <= value <= 10 ** 308
+    return type(value) is float and math.isfinite(value) and value >= 0
+
+
 class BudgetPolicyEnforcer:
     """agentmeter/sentinel-style example: spending cap + allowlist.
 
@@ -104,30 +118,37 @@ class BudgetPolicyEnforcer:
 
     def __init__(self, max_amount: float,
                  allowed_counterparties: set[str] | None = None):
-        if (isinstance(max_amount, bool)
-                or not isinstance(max_amount, (int, float))
-                or not math.isfinite(max_amount) or max_amount < 0):
+        if not _finite_non_negative(max_amount):
             raise ValueError("max_amount must be a finite, "
                              "non-negative number")
+        if allowed_counterparties is not None and (
+                not isinstance(allowed_counterparties, (set, frozenset))
+                or not all(isinstance(c, str)
+                           for c in allowed_counterparties)):
+            raise ValueError(
+                "allowed_counterparties must be a set of strings")
         self.max_amount = max_amount
         self.allowed = allowed_counterparties
 
     def check(self, action: Action) -> Check:
+        if not isinstance(getattr(action, "metadata", None), dict):
+            return Check("policy:budget", "fail",
+                         "action metadata must be a dict")
         amount = action.metadata.get("amount")
         counterparty = action.metadata.get("counterparty")
         if amount is None:
             return Check("policy:budget", "missing",
                          "action carries no amount to check")
-        if (isinstance(amount, bool)
-                or not isinstance(amount, (int, float))
-                or not math.isfinite(amount) or amount < 0):
+        if not _finite_non_negative(amount):
             return Check("policy:budget", "fail",
                          f"amount {amount!r} is not a finite, "
                          f"non-negative number")
         if amount > self.max_amount:
             return Check("policy:budget", "fail",
                          f"amount {amount} exceeds cap {self.max_amount}")
-        if self.allowed is not None and counterparty not in self.allowed:
+        if self.allowed is not None and (
+                not isinstance(counterparty, str)
+                or counterparty not in self.allowed):
             return Check("policy:budget", "fail",
                          f"counterparty {counterparty!r} not allowlisted")
         return Check("policy:budget", "pass",

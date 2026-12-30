@@ -174,6 +174,7 @@ def test_backfilled_imp_real_001_is_honest_gap():
     ["improve-demo"],
     ["eval"],
     ["memory-demo"],
+    ["plan-demo"],
 ])
 def test_readme_cli_commands_exit_zero(argv):
     proc = subprocess.run(
@@ -198,6 +199,7 @@ def test_verify_cycle_gap_exits_three_not_zero():
     ["improve-demo", "extra"],
     ["eval", "extra"],
     ["memory-demo", "extra"],
+    ["plan-demo", "extra"],
     ["verify-cycle"],
     ["verify-cycle", "a.json", "extra"],
     ["bogus-command"],

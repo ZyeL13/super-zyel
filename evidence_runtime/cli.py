@@ -5,6 +5,7 @@
     python3 -m evidence_runtime improve-demo  # skill patch loop
     python3 -m evidence_runtime eval          # registered suites
     python3 -m evidence_runtime memory-demo   # semantic memory loop
+    python3 -m evidence_runtime plan-demo     # plan-as-claims loop
     python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
@@ -25,6 +26,7 @@ from .cycle import (apply_and_record_cycle, load_cycle_artifact,
 from .gate import evaluate
 from .ledger import ReceiptLedger
 from .memory import SemanticMemory
+from .planning import Planner
 from .schema import (Action, Claim, Dispute, EvidenceRef, Outcome,
                      sha256_hex)
 from .eval_runner import TrustedEvalRunner
@@ -356,6 +358,102 @@ def run_memory_demo(out=print) -> int:
         return 0 if ok else 1
 
 
+
+def run_plan_demo(out=print) -> int:
+    """Plan-as-claims on a self-contained scratch store: a 3-step
+    bug-fix plan where out-of-order claims are refused, a step
+    without evidence is blocked (never done), evidence-backed steps
+    are ACCEPTED in dependency order, and completion is filed as a
+    claim that only the gate can accept."""
+    commit = b"9f2c4a1b8e7d6c5a4b3a291807f6e5d4c3b2a190"
+    report = b'{"passed": 42, "failed": 0, "total": 42}'
+
+    def evidence(eid: str, kind: str, blob: bytes):
+        return EvidenceRef.from_bytes(
+            id=eid, kind=kind, source="github:ZyeL13/example",
+            data=blob, captured_at=T0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store_path = Path(tmp) / "plans.jsonl"
+        planner = Planner(store_path)
+        plan = planner.create_plan(
+            "PLAN-001", "fix the flaky parser test", [
+                {"id": "reproduce", "description": "reproduce the flake",
+                 "claim_type": "action_done",
+                 "required_evidence": ["commit"], "depends_on": [],
+                 "actor": "builder-agent"},
+                {"id": "fix", "description": "fix it, tests green",
+                 "claim_type": "bug_fixed",
+                 "required_evidence": [], "depends_on": ["reproduce"],
+                 "actor": "builder-agent"},
+                {"id": "ship", "description": "ship the fix",
+                 "claim_type": "shipped",
+                 "required_evidence": [], "depends_on": ["fix"],
+                 "actor": "builder-agent"},
+            ], created_by="builder-agent", created_at=T0)
+        out(f"[1] plan {plan.id}: {plan.goal} "
+            f"(status {plan.status}, progress {plan.progress})")
+
+        # Out of order: ship before fix is refused, no event recorded.
+        try:
+            planner.claim_step("PLAN-001", "ship", claimed_at=T0,
+                               evidence=[evidence("gh:c0", "commit",
+                                                  commit)],
+                               evidence_data={"gh:c0": commit})
+            out("    ERROR: out-of-order claim was admitted")
+            return 1
+        except ValueError as exc:
+            out(f"    out-of-order claim refused: {exc}")
+
+        # Without evidence: NEEDS_EVIDENCE, blocked, never done.
+        r = planner.claim_step("PLAN-001", "reproduce", claimed_at=T0)
+        out(f"[2] claim reproduce without evidence: "
+            f"{r.outcome.value} -> step {r.step_status}, "
+            f"plan {r.plan_status}")
+        assert r.step_status == "blocked_on_evidence"
+
+        # With evidence, in dependency order: ACCEPTED step by step.
+        steps = [
+            ("reproduce", [evidence("gh:c1", "commit", commit)],
+             {"gh:c1": commit}),
+            ("fix", [evidence("gh:c2", "commit", commit),
+                     evidence("gh:t2", "test_report", report)],
+             {"gh:c2": commit, "gh:t2": report}),
+            ("ship", [evidence("gh:c3", "commit", commit)],
+             {"gh:c3": commit}),
+        ]
+        for step_id, ev, data in steps:
+            r = planner.claim_step("PLAN-001", step_id, claimed_at=T0,
+                                   evidence=ev, evidence_data=data)
+            out(f"[3] claim {step_id} with evidence: "
+                f"{r.outcome.value} -> step {r.step_status}, "
+                f"plan {r.plan_status} "
+                f"(receipt {r.receipt.hash[:16]}...)")
+            assert r.outcome is Outcome.ACCEPTED
+
+        # Completion is itself a claim; the planner builds the
+        # plan_report from derived state, the gate decides.
+        done = planner.file_completion("PLAN-001",
+                                       actor="builder-agent",
+                                       filed_at=T0)
+        state = planner.get_plan("PLAN-001")
+        out(f"[4] file completion: {done.outcome.value}, "
+            f"plan {state.status}, progress {state.progress} "
+            f"(receipt {done.receipt.hash[:16]}...)")
+        assert done.outcome is Outcome.ACCEPTED
+        assert state.status == "completed"
+
+        anchor = planner.anchor()
+        reloaded = Planner(store_path)
+        ok = (planner.verify_chain(anchor=anchor)
+              and reloaded.verify_chain(anchor=anchor)
+              and reloaded.get_plan("PLAN-001").status == "completed")
+        out(f"[5] event chain valid: {ok} "
+            f"(anchor length={anchor[0]}, head={anchor[1][:16]}...; "
+            f"reloaded from disk, state replayed)")
+        return 0 if ok else 1
+
+
 def run_verify_cycle(path: str, out=print) -> int:
     """Recompute a committed cycle artifact (skills/cycles/*.json).
 
@@ -394,12 +492,14 @@ def main(argv: list[str] | None = None) -> int:
         return run_eval()
     if argv == ["memory-demo"]:
         return run_memory_demo()
+    if argv == ["plan-demo"]:
+        return run_plan_demo()
     if argv[0] == "verify-cycle" and len(argv) == 2:
         return run_verify_cycle(argv[1])
     # Unknown commands and extra arguments are usage errors (exit
     # 2), never silently ignored.
     print("usage: python3 -m evidence_runtime "
-          "[demo|improve-demo|eval|memory-demo|verify-cycle <path>]",
+          "[demo|improve-demo|eval|memory-demo|plan-demo|verify-cycle <path>]",
           file=sys.stderr)
     return 2
 

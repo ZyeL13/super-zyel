@@ -48,13 +48,26 @@ What is missing: automatic weakness detection, richer evals than
 deterministic text checks, and any learning that is not a discrete,
 human-approved patch.
 
-### 4. Reasoning & planning — ABSENT (rented, gated)
+### 4. Reasoning & planning — EMBRYO (planning foundation present)
 
 Multi-step strategy, evaluating alternatives, replanning when conditions
-change. The reasoning is rented from the LLM. What super-zyel adds is the
-gate around it: a plan's steps can be filed as claims, each step's
-completion needs evidence, and a step without evidence is
-`NEEDS_EVIDENCE`, never silently done.
+change. The reasoning is still rented from the LLM: this runtime does
+not generate plans and does not execute steps. What it now owns is the
+state machine around a plan (`evidence_runtime/planning.py`,
+plan-as-claims): a plan is a DAG of steps, each step is a gate-known
+claim with canonical evidence requirements and dependencies, and a
+step is done only when the gate ACCEPTED its evidence — there is no
+mark-done API and caller verdicts are never trusted. A step claimed
+without evidence is `blocked_on_evidence`, never silently done; a
+REJECTED step fails the plan version and blocks its dependents until
+the plan is revised (a new plan superseding the old, history never
+mutates). Plan status and progress are derived from step verdicts,
+and completion is itself filed as a `plan_completed` claim whose
+`plan_report` evidence the planner builds from derived state.
+Execution state persists as an append-only hash-chained event log
+that replays or fails load. Missing, plainly: autonomous plan
+generation, replanning intelligence, conditional/looping plans (DAG
+only), and outcome evaluation beyond step verdicts.
 
 ### 5. Memory architecture — EMBRYO (3 of 4)
 
@@ -154,10 +167,10 @@ and the agent's chain-of-thought never go on-chain — only hashes,
 metadata, signatures, and proofs that need independent verification.
 Original data stays off-chain, encrypted, access-controlled.
 
-1. **Planning foundation** (next). Plan-as-claims: a multi-step plan
-   split into per-step claims with dependency tracking, execution
-   state, and outcome evaluation. A step without evidence cannot
-   count as done. This completes the cognitive core's missing piece.
+1. **Planning foundation** (present, embryo). Plan-as-claims: a
+   multi-step plan split into per-step claims with dependency
+   tracking, execution state, and outcome evaluation. A step
+   without evidence cannot count as done.
 2. **Cryptographic identity.** Human approval signatures and agent
    verdict signatures replace boolean attestation. Identity needs a
    full lifecycle, not just a wallet: key rotation, revocation,

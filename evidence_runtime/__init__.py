@@ -10,6 +10,9 @@ from .eval_runner import EvalSuiteError, TrustedEvalRunner
 from .gate import evaluate
 from .ledger import ReceiptLedger
 from .memory import AssertResult, MemoryFact, SemanticMemory
+from .planning import (ClaimStepResult, CompletionResult, Plan,
+                       PlanState, Planner, Step, StepState,
+                       validate_plan)
 from .schema import (Action, Check, Claim, Dispute, EvidenceRef, Objection,
                      Outcome, Receipt, Verdict)
 from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
@@ -18,7 +21,9 @@ from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
 from .witness_adapter import WitnessGateAdapter, witness_check
 
 __version__ = "0.1.0"
-__all__ = ["Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError", "MemoryFact", "SemanticMemory",
+__all__ = ["Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError", "ClaimStepResult", "CompletionResult", "MemoryFact", "Plan",
+           "PlanState", "Planner", "SemanticMemory", "Step",
+           "StepState",
            "EvidenceProducer", "EvidenceRef", "MarketSnapshotProducer",
            "Objection", "Outcome", "PolicyEnforcer", "Receipt",
            "ReceiptLedger", "SkillEntry", "SkillPatchProposal",
@@ -26,5 +31,5 @@ __all__ = ["Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "
            "WitnessGateAdapter", "apply_and_record_cycle", "apply_proposal",
            "build_cycle_artifact", "evaluate", "load_cycle_artifact",
            "verify_cycle_artifact", "write_cycle_artifact",
-           "evaluate_proposal", "make_bound_eval_report",
+           "evaluate_proposal", "make_bound_eval_report", "validate_plan",
            "make_eval_evidence", "witness_check"]

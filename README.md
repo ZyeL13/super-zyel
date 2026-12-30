@@ -27,8 +27,9 @@ python3 -m evidence_runtime               # demo klaim + gate + receipt
 python3 -m evidence_runtime improve-demo  # demo loop self-improvement
 python3 -m evidence_runtime eval          # jalanin eval suite skill
 python3 -m evidence_runtime memory-demo   # demo memori semantik
+python3 -m evidence_runtime plan-demo     # demo plan-as-claims
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
-python3 -m pytest                         # 206 tes
+python3 -m pytest                         # 270 tes
 ```
 
 Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
@@ -54,6 +55,14 @@ Sama galaknya. Super-zyel sekarang punya memori semantik, tapi isinya bukan fakt
 Yang paling gue suka: kalau dua fakta terpercaya saling bertabrakan, nggak ada yang diam-diam menang. Dua-duanya disimpan, dua-duanya ditandai contested, dan query terpercaya nggak mengembalikan satu pun sampai konfliknya diselesaikan secara eksplisit lewat supersede yang juga harus bawa bukti dan alasan. Fakta lama yang digantikan tetap ada di store, ditandai superseded, nggak pernah dihapus. Dan setiap hasil query selalu bawa provenance-nya: sumbernya siapa, buktinya apa, verdict dan receipt-nya mana. Nggak ada API yang ngasih nilai doang tanpa asal-usulnya. Confidence juga dihitung dari bukti dan koroborasi sumber berbeda, bukan dikarang yang ngaku.
 
 Batas jujurnya tetap sama kayak bagian lain: provenance membuktikan siapa yang ngaku dan bukti apa yang dia bawa, bukan membuktikan faktanya benar. Bukti karangan yang bentuknya rapi masih bisa lolos skema, dan deteksi konfliknya masih pencocokan subjek+predikat persis, belum ada pemahaman bahasa. Itu gue tulis apa adanya, bukan gue tutup-tutupi.
+
+## Terus rencananya gimana?
+
+Rencana di sini bukan daftar tugas yang bisa dicentang agent sesuka hati. Plan itu graf langkah, dan setiap langkah adalah klaim yang harus lewat gate yang sama: langkah cuma bisa jadi done kalau buktinya ACCEPTED. Nggak ada tombol "tandai selesai", verdict karangan dari yang ngaku nggak dipercaya, dan progres plan dihitung dari verdict langkah-langkahnya, bukan dilaporkan sendiri.
+
+Aturannya galak kayak yang lain. Langkah yang diklaim sebelum dependensinya beres ditolak mentah-mentah. Langkah tanpa bukti statusnya blocked, bukan done, dan yang bergantung sama dia tetap nunggu. Langkah yang buktinya ditolak bikin plan versi itu gagal dan dependensinya keblokir permanen, jalan keluarnya bukan ngedit riwayat, tapi bikin plan revisi baru yang menggantikan yang lama. Selesainya plan pun bukan deklarasi: penyelesaian diajukan sebagai klaim sendiri, laporannya dibangun planner dari keadaan sebenarnya, dan gate yang mutusin.
+
+Batas jujurnya: planner ini menilai klaim langkah, dia nggak bikin rencana dan nggak menjalankan langkahnya. Bikin rencana tetap kerjaan LLM, menjalankan tetap kerjaan sistem lain. Dependensinya juga masih graf sederhana, belum ada cabang kondisional atau replanning pintar. Itu gue tulis apa adanya.
 
 ## Ini gabungan dari mana?
 

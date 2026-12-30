@@ -17,6 +17,8 @@ never lowers the bar:
     skill_improvement -> eval_report
     fact_asserted     -> at least one recognised evidence kind
                          (semantic memory entry; see memory.py)
+    plan_completed    -> plan_report
+                         (plan-as-claims completion; see planning.py)
 
 Evidence CONTENT is schema-validated per kind, not just attached.
 Semantically empty evidence (``b"{}"``, ``b"pass"``, a failed test
@@ -40,6 +42,13 @@ report, a BLOCK witness report) never accepts a claim:
                     integer ``n`` >= 5. (Binding to a specific patch
                     and runner verification live in self_improve;
                     the gate alone does not prove an eval ran.)
+    plan_report     JSON object with non-empty ``plan_id`` and a
+                    non-empty ``steps`` list of {step_id, outcome,
+                    verdict_hash}: all ACCEPTED passes, any REJECTED
+                    fails, anything outstanding is missing. (The
+                    planner builds this from derived state and the
+                    event log replays it; the gate alone does not
+                    prove the steps ran.)
 
 JSON evidence is parsed strictly: duplicate keys and the non-JSON
 constants NaN/Infinity are rejected. Unrecognised evidence kinds
@@ -72,6 +81,7 @@ CANONICAL_REQUIRED_EVIDENCE: dict[str, tuple[str, ...]] = {
     "action_done": (),
     "skill_improvement": ("eval_report",),
     "fact_asserted": (),
+    "plan_completed": ("plan_report",),
 }
 
 # Claim types whose canonical bar is "at least one recognised
@@ -81,7 +91,7 @@ ANY_EVIDENCE_CLAIM_TYPES = frozenset({"action_done", "fact_asserted"})
 
 RECOGNISED_EVIDENCE_KINDS = frozenset({
     "commit", "test_report", "eval_report", "market_snapshot",
-    "witness_report",
+    "witness_report", "plan_report",
 })
 
 _SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -217,6 +227,57 @@ def _content_check(kind: str, blob: bytes) -> Check:
                              "before/after, boolean higher_is_better, "
                              "integer n >= 5")
             return Check(name, "pass", f"eval_report {metric} n={n}")
+        if kind == "plan_report":
+            plan_id, steps = obj.get("plan_id"), obj.get("steps")
+            if not isinstance(plan_id, str) or not plan_id.strip() \
+                    or not isinstance(steps, list) or not steps:
+                return Check(name, "fail",
+                             "plan_report needs plan_id and a "
+                             "non-empty steps list")
+            seen = set()
+            outcomes = []
+            for step in steps:
+                if not isinstance(step, dict) \
+                        or set(step) != {"step_id", "outcome",
+                                         "verdict_hash"} \
+                        or not isinstance(step["step_id"], str) \
+                        or not step["step_id"]:
+                    return Check(name, "fail",
+                                 "plan_report steps must be "
+                                 "{step_id, outcome, verdict_hash}")
+                if step["step_id"] in seen:
+                    return Check(name, "fail",
+                                 "plan_report has duplicate step ids")
+                seen.add(step["step_id"])
+                outcome = step["outcome"]
+                if outcome not in ("ACCEPTED", "NEEDS_EVIDENCE",
+                                   "REJECTED", "PENDING"):
+                    return Check(name, "fail",
+                                 f"plan_report step outcome "
+                                 f"{outcome!r} is not a verdict")
+                if outcome == "ACCEPTED" and not (
+                        isinstance(step["verdict_hash"], str)
+                        and _SHA_RE.match(step["verdict_hash"])):
+                    return Check(name, "fail",
+                                 "ACCEPTED plan step needs a "
+                                 "verdict_hash commitment")
+                if outcome == "PENDING" \
+                        and step["verdict_hash"] is not None:
+                    return Check(name, "fail",
+                                 "PENDING plan step cannot carry a "
+                                 "verdict_hash")
+                outcomes.append(outcome)
+            if any(o == "REJECTED" for o in outcomes):
+                return Check(name, "fail",
+                             "plan has a REJECTED step; it cannot "
+                             "complete as filed")
+            if all(o == "ACCEPTED" for o in outcomes):
+                return Check(name, "pass",
+                             f"plan {plan_id}: all {len(steps)} "
+                             "steps ACCEPTED")
+            return Check(name, "missing",
+                         f"plan {plan_id}: steps outstanding "
+                         f"{outcomes}")
     except (ValueError, UnicodeDecodeError) as exc:
         return Check(name, "fail", f"{kind} evidence is malformed: {exc}")
     return Check(name, "fail", f"unrecognised evidence kind: {kind!r}")

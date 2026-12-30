@@ -21,7 +21,9 @@ committed artifacts alone:
 - receipt: the ledger record (seq/hash/verdict_hash/...);
 - approval: ``human_approved``, ``approved_by`` label, ``approved_at``.
 
-Approval has two strengths. The legacy path records a boolean
+Approval has two strengths, labelled in the artifact as
+``approval_kind``: ``legacy-attestation`` vs ``identity-signed``.
+The legacy path records a boolean
 attestation by the operator who ran apply: whoever can write the
 artifact can write ``human_approved: true``, and the artifact says
 so. The phase-2 path (identity.py) carries a signed approval: an
@@ -154,6 +156,8 @@ def build_cycle_artifact(proposal: SkillPatchProposal, verdict: Verdict,
         "receipt": receipt.to_dict(),
         "approval": {
             "human_approved": True,
+            "approval_kind": "identity-signed" if signed_approval
+                    else "legacy-attestation",
             "approved_by": approved_by,
             "approved_at": approved_at or now_iso(),
             "note": SIGNED_APPROVAL_NOTE if signed_approval
@@ -230,6 +234,9 @@ def apply_and_record_cycle(registry: SkillRegistry,
                            recorded_at: str | None = None,
                            signed_approval: dict | None = None,
                            identity_registry=None,
+                           approver_keypair=None,
+                           expected_registry_anchor=None,
+                           expected_genesis_fingerprint: str | None = None,
                            ) -> tuple[Receipt, Path]:
     """Apply an approved proposal and emit its cycle artifact.
 
@@ -247,15 +254,29 @@ def apply_and_record_cycle(registry: SkillRegistry,
     if entry is None:
         raise ValueError(f"unknown skill: {proposal.skill_name}")
     if signed_approval is not None:
-        # Phase-2 strong path: verify the signature, scope, expiry,
-        # revocation, and nonce freshness BEFORE apply; the nonce is
-        # consumed only after apply succeeds (below), so a failed
-        # apply does not burn the approval. A verified signed
-        # approval replaces the boolean attestation.
+        # Phase-2 strong path: verify the signature, granted
+        # scope/human-rooted authority, expiry, revocation, and
+        # nonce freshness BEFORE apply; the nonce is consumed only
+        # after apply succeeds (below), so a failed apply does not
+        # burn the approval. Consumption records an authenticated
+        # nonce_use signed by the approver key, hence
+        # approver_keypair is required. A verified signed approval
+        # replaces the boolean attestation.
         if identity_registry is None:
             raise ValueError(
                 "signed_approval needs an identity_registry to "
                 "verify against")
+        if approver_keypair is None:
+            raise ValueError(
+                "signed_approval needs approver_keypair to record "
+                "the authenticated nonce consumption")
+        identity_registry.check_expected()
+        if expected_registry_anchor is not None or \
+                expected_genesis_fingerprint is not None:
+            identity_registry.check_expected(
+                expected_anchor=expected_registry_anchor,
+                expected_genesis_fingerprint=
+                expected_genesis_fingerprint)
         from .identity import CTX_APPROVAL
         identity_registry.verify_signed_payload(
             signed_approval, expected_context=CTX_APPROVAL,
@@ -301,7 +322,8 @@ def apply_and_record_cycle(registry: SkillRegistry,
                     "proposal_id": proposal.id,
                     "proposed_sha256": sha256_hex(
                         proposal.proposed_content)},
-                scope="skill_apply", consume_nonce=True)
+                scope="skill_apply", consume_nonce=True,
+                nonce_signer_keypair=approver_keypair)
         path = write_cycle_artifact(
             registry, proposal, verdict, receipt,
             base_content=base_content, approved_by=approved_by,
@@ -310,6 +332,9 @@ def apply_and_record_cycle(registry: SkillRegistry,
         receipts = getattr(ledger, "receipts", None)
         if receipts is not None:
             del receipts[receipts_before:]
+        provenance = getattr(ledger, "_provenance", None)
+        if provenance is not None:
+            del provenance[receipts_before:]
         entry.version, entry.sha256 = old_version, old_sha
         for target, data in ((skill_path, base_bytes),
                              (registry.registry_path,
@@ -322,18 +347,26 @@ def apply_and_record_cycle(registry: SkillRegistry,
     return receipt, path
 
 
-def _check(name: str, ok: bool, detail: str) -> dict:
-    return {"name": name, "status": "pass" if ok else "fail",
+def _check(name: str, ok: bool, detail: str,
+           status: str | None = None) -> dict:
+    return {"name": name,
+            "status": status or ("pass" if ok else "fail"),
             "detail": detail}
 
 
 def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
-                          identity_registry=None) -> dict:
+                          identity_registry=None, *,
+                          expected_registry_anchor=None,
+                          expected_genesis_fingerprint: str | None = None
+                          ) -> dict:
     """Recompute a cycle artifact from its committed contents.
 
-    Returns {"status": PASS | PASS_WITH_RECONSTRUCTION_GAP | FAIL,
-    "checks": [{name, status, detail}]}. Never raises on malformed
-    input: malformed is a FAIL with the reason named."""
+    Returns {"status": PASS | PASS_WITH_RECONSTRUCTION_GAP |
+    UNVERIFIED | FAIL, "checks": [{name, status, detail}]}.
+    A signed approval that cannot be checked (no identity
+    registry supplied) earns check status "unverified" and overall
+    UNVERIFIED -- never a PASS-family status. Never raises on
+    malformed input: malformed is a FAIL with the reason named."""
     checks: list[dict] = []
 
     def fail(name: str, detail: str) -> dict:
@@ -544,18 +577,23 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
         f"!= committed verdict hash {verdict_hash[:16]}...; the "
         f"receipt does not verifiably commit to this verdict"))
 
-    # --- approval: attestation, or signed when present ---
+    # --- approval: legacy attestation, or signed when present ---
     signed_approval = approval.get("signed_approval")
+    approval_kind = approval.get("approval_kind")
+    kind_ok = approval_kind is None or approval_kind == (
+        "identity-signed" if signed_approval is not None
+        else "legacy-attestation")
     checks.append(_check(
         "approval:recorded",
         approval.get("human_approved") is True
         and isinstance(approval.get("approved_by"), str)
-        and bool(approval["approved_by"].strip()),
-        "human approval signed by a registered identity "
-        "(see approval:signature)"
+        and bool(approval["approved_by"].strip()) and kind_ok,
+        "approval_kind: identity-signed; human approval signed by "
+        "a registered identity (see approval:signature)"
         if signed_approval is not None else
-        "human approval attested by the operator (attestation, "
-        "not identity proof)"))
+        "approval_kind: legacy-attestation; boolean human approval "
+        "attested by the operator (legacy attestation, not "
+        "identity proof)"))
     if signed_approval is not None:
         from .identity import CTX_APPROVAL
         binding_ok = isinstance(signed_approval, dict) and \
@@ -571,13 +609,23 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
                 "signed approval does not commit to this proposal "
                 "id + proposed content hash"))
         elif identity_registry is None:
+            # An unchecked signature earns nothing: distinct
+            # unverified check + overall UNVERIFIED, never PASS.
             checks.append(_check(
-                "approval:signature", True,
-                "signed approval commits to this proposal; "
+                "approval:signature", False,
+                "signed approval present but NOT verified: "
                 "cryptographic verification needs the identity "
-                "registry (not supplied)"))
+                "registry (not supplied)",
+                status="unverified"))
         else:
             try:
+                identity_registry.check_expected()
+                if expected_registry_anchor is not None or \
+                        expected_genesis_fingerprint is not None:
+                    identity_registry.check_expected(
+                        expected_anchor=expected_registry_anchor,
+                        expected_genesis_fingerprint=
+                        expected_genesis_fingerprint)
                 identity_registry.verify_signed_payload(
                     signed_approval, expected_context=CTX_APPROVAL,
                     expected_fields={
@@ -588,8 +636,10 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
                 checks.append(_check(
                     "approval:signature", True,
                     "approval signature verifies against the "
-                    "identity registry; nonce recorded there for "
-                    "this exact payload"))
+                    "identity registry; authenticated nonce_use "
+                    "recorded there for this exact payload; "
+                    "authorization evaluated at the "
+                    "signer-asserted signing timestamp"))
             except ValueError as exc:
                 checks.append(_check(
                     "approval:signature", False,
@@ -636,13 +686,21 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
             if reconstruction_valid else
             f"reconstruction declaration invalid: {errors}"))
 
-    failed = [c for c in checks if c["status"] != "pass"]
-    if not failed:
+    failed = [c for c in checks if c["status"] == "fail"]
+    unverified = [c for c in checks if c["status"] == "unverified"]
+    if not failed and not unverified:
         return {"status": "PASS", "checks": checks}
     if [c["name"] for c in failed] == ["receipt:verdict_binding"] \
-            and reconstruction_valid:
+            and reconstruction_valid and not unverified:
         return {"status": "PASS_WITH_RECONSTRUCTION_GAP",
                 "checks": checks}
+    if not failed or ([c["name"] for c in failed]
+                      == ["receipt:verdict_binding"]
+                      and reconstruction_valid):
+        # Only an unchecked signature (plus at most the declared
+        # reconstruction gap) stands between this and PASS: that
+        # is UNVERIFIED, explicitly not a PASS-family result.
+        return {"status": "UNVERIFIED", "checks": checks}
     return {"status": "FAIL", "checks": checks}
 
 

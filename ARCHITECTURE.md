@@ -175,24 +175,41 @@ Original data stays off-chain, encrypted, access-controlled.
    without evidence cannot count as done.
 2. **Cryptographic identity** (present, embryo). Ed25519 identity
    registry (pure-Python RFC 8032, stdlib-only; explicitly not
-   side-channel resistant) with self-signed registration, rotation
-   (old signatures verify historically, new approvals from a
-   rotated-out key are refused), revocation by self or designated
-   recovery identity, expiry, nonce+timestamp+domain-separator
-   replay protection, and scoped, expiring, non-escalating
-   delegation. Signed skill-apply approval and identity-signed
-   verdicts are wired into the cycle artifact and the ledger; the
-   boolean approval path remains as labelled legacy attestation.
+   side-channel resistant) with self-signed registration that
+   confers NO authority by itself: scopes and role take effect
+   only via grants signed by an `identity_admin` holder, and the
+   sole initial admin is the explicitly marked genesis identity
+   (first event of an empty registry). Rotation requires
+   proof-of-possession of the new key (old signatures verify
+   historically, new approvals from a rotated-out key are
+   refused), revocation by self or a live designated recovery
+   identity, expiry, authenticated nonce+timestamp+domain-
+   separator replay protection, and scoped, expiring,
+   non-escalating delegation whose full chain is re-validated at
+   every use. Signed skill-apply approval and identity-signed
+   verdicts are wired into the cycle artifact and the ledger
+   (identity-required by default wherever a registry exists;
+   registry consumers can pin the genesis fingerprint/anchor);
+   the boolean approval and HMAC paths remain as labelled legacy
+   attestation, and a signed approval checked without a registry
+   is UNVERIFIED, never a pass.
    A signature proves who approved what; it never proves the
    approval was correct or informed. Key custody is the operator's
    problem: mode-0600 key files, no hardware keys.
 3. **Verifiable ledger** (present, embryo). Signed checkpoints commit
-   to every store's (length, head hash, Merkle root) and are
-   themselves hash-chained; proof bundles (full records, or Merkle
-   inclusion proofs plus a prefix-consistency proof) verify
-   independently from the bundle alone -- tamper, truncation,
-   prefix rewrite, forged signature, and checkpoint replay all
-   FAIL against a trusted previous checkpoint/fingerprint. A hash
+   to a recorded coverage set of stores (each store's length, head
+   hash, store-name-bound Merkle root, or an explicit absent
+   marker) and are themselves hash-chained; checkpointing is a
+   manual API/CLI act, not a runtime cadence. Proof bundles (full
+   records, or Merkle inclusion proofs plus an RFC 6962
+   consistency proof) verify from the bundle alone, but a plain
+   PASS requires a trust anchor the verifier supplies (pinned
+   signer fingerprint and/or a trusted previous checkpoint);
+   without one the result is PASS-UNANCHORED, a distinct
+   non-success status. Against an anchor, tamper, truncation,
+   dropped stores, prefix rewrite, forged signature, signer
+   change without rotation proof, and checkpoint replay all
+   FAIL. A hash
    anchored anywhere does not by itself prove the ledger is
    complete, and without external publication an operator can
    still withhold or wholesale-replace a checkpoint; that is

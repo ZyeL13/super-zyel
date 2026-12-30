@@ -493,3 +493,40 @@ def test_artifact_write_failure_rolls_back_apply(fresh_registry,
         registry, proposal, verdict, ledger, human_approved=True,
         approved_by="op", approved_at=T0, recorded_at=T0)
     assert path.exists() and len(ledger.receipts) == 1
+
+
+# --- audit 9f1d3d7 M4/M5: unverified approval, legacy labelling ---
+
+def test_m4_signed_approval_without_registry_is_unverified(
+        applied_cycle):
+    registry, _, _, _, path = applied_cycle
+    artifact = load_cycle_artifact(path)
+    # Legacy boolean approval is labelled as such.
+    assert artifact["approval"]["approval_kind"] == \
+        "legacy-attestation"
+    result = verify_cycle_artifact(artifact, registry)
+    assert result["status"] == "PASS"
+    detail = next(c["detail"] for c in result["checks"]
+                  if c["name"] == "approval:recorded")
+    assert "legacy-attestation" in detail
+    # Garbage signed approval, no registry: UNVERIFIED, never a
+    # PASS-family status (the audit M4 forgery).
+    artifact["approval"]["approval_kind"] = "identity-signed"
+    artifact["approval"]["signed_approval"] = {
+        "identity_id": "mallory", "fingerprint": "a" * 64,
+        "context": "super-zyel/skill-apply-approval/v1",
+        "fields": {"proposal_id": "IMP-T01",
+                   "proposed_sha256":
+                       artifact["proposal"]["proposed_sha256"]},
+        "nonce": "n", "timestamp": T0, "signature": "00" * 64}
+    artifact["approval"]["approver_fingerprint"] = "a" * 64
+    result = verify_cycle_artifact(artifact, registry)
+    assert result["status"] == "UNVERIFIED"
+    check = next(c for c in result["checks"]
+                 if c["name"] == "approval:signature")
+    assert check["status"] == "unverified"
+    # With a registry supplied the same garbage FAILs outright.
+    from evidence_runtime.identity import IdentityRegistry
+    result = verify_cycle_artifact(
+        artifact, registry, identity_registry=IdentityRegistry())
+    assert result["status"] == "FAIL"

@@ -8,8 +8,8 @@
     python3 -m evidence_runtime plan-demo     # plan-as-claims loop
     python3 -m evidence_runtime identity-demo # cryptographic identity loop
     python3 -m evidence_runtime checkpoint-demo # verifiable ledger loop
-    python3 -m evidence_runtime verify-bundle <bundle.json>
-    python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
+    python3 -m evidence_runtime verify-bundle <bundle.json> [--fingerprint FP] [--require-signed] [--previous CP.json]
+    python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json [--registry identities.jsonl]
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
 -> gate verdict -> receipt appended to the hash chain. Then the same
@@ -26,7 +26,7 @@ from pathlib import Path
 
 from .adapters import BudgetPolicyEnforcer, StaticEvidenceProducer
 from .checkpoint import (build_bundle, create_checkpoint, export_bundle,
-                         load_bundle, verify_bundle)
+                         load_bundle, verify_bundle, verify_exit_code)
 from .cycle import (apply_and_record_cycle, load_cycle_artifact,
                     verify_cycle_artifact)
 from .gate import evaluate
@@ -480,11 +480,16 @@ def run_identity_demo(out=print) -> int:
         runner = TrustedEvalRunner(registry)
         identities = IdentityRegistry(Path(tmp) / "identities.jsonl")
         human, agent = KeyPair.generate(), KeyPair.generate()
+        # Genesis identity is the registry trust anchor; everyone
+        # else starts unprivileged and authority comes only from
+        # admin-signed grants (registration asserts, never grants).
         identities.register("zyel", human, role="human",
                             scopes=["skill_apply", "verdict_sign"],
-                            timestamp=ts())
+                            timestamp=ts(), genesis=True)
         identities.register("agent-1", agent, role="agent",
                             scopes=["verdict_sign"], timestamp=ts())
+        identities.grant("zyel", human, "agent-1", ["verdict_sign"],
+                         role="agent", timestamp=ts())
         identities.delegate(
             "del-1", "zyel", human, "agent-1", ["skill_apply"],
             expires_at=ts(hours=1), max_uses=1, timestamp=ts())
@@ -510,7 +515,7 @@ def run_identity_demo(out=print) -> int:
         id_ledger = ReceiptLedger(
             identity_registry=identities,
             require_identity_signature=True)
-        receipt = id_ledger.append(verdict)
+        receipt = id_ledger.append(verdict, signer_keypair=agent)
         out(f"[2] agent-signed verdict recorded in identity ledger "
             f"(receipt {receipt.hash[:16]}...); no HMAC involved")
 
@@ -521,7 +526,8 @@ def run_identity_demo(out=print) -> int:
         ledger = ReceiptLedger()
         receipt, artifact_path = apply_and_record_cycle(
             registry, proposal, verdict, ledger,
-            signed_approval=approval, identity_registry=identities)
+            signed_approval=approval, identity_registry=identities,
+            approver_keypair=agent)
         result = verify_cycle_artifact(
             load_cycle_artifact(artifact_path), registry,
             identity_registry=identities)
@@ -536,7 +542,8 @@ def run_identity_demo(out=print) -> int:
         try:
             identities.verify_signed_payload(
                 approval, expected_context=CTX_APPROVAL,
-                scope="skill_apply", consume_nonce=True)
+                scope="skill_apply", consume_nonce=True,
+                nonce_signer_keypair=agent)
             out("    ERROR: replayed approval was accepted")
             return 1
         except ValueError as exc:
@@ -546,13 +553,13 @@ def run_identity_demo(out=print) -> int:
         # signature from the delegate key.
         identities.delegate(
             "del-short", "zyel", human, "agent-1", ["skill_apply"],
-            expires_at=ts(seconds=60), timestamp=ts())
+            expires_at=ts(seconds=70), timestamp=ts(seconds=10))
         late = make_skill_approval(
-            agent, "agent-1", "IMP-ID-002", "a" * 64, timestamp=ts())
+            agent, "agent-1", "IMP-ID-002", "a" * 64, timestamp=ts(seconds=10))
         try:
             identities.verify_signed_payload(
                 late, expected_context=CTX_APPROVAL,
-                scope="skill_apply", now=ts(seconds=120),
+                scope="skill_apply", now=ts(seconds=130),
                 window_seconds=3600)
             out("    ERROR: expired delegation authorized")
             return 1
@@ -562,16 +569,16 @@ def run_identity_demo(out=print) -> int:
         # Revoked key: signatures rejected outright.
         rogue = KeyPair.generate()
         identities.register("agent-2", rogue, role="agent",
-                            scopes=["skill_apply"], timestamp=ts())
+                            scopes=["skill_apply"], timestamp=ts(seconds=11))
         identities.revoke("agent-2", rogue, reason="key compromised",
-                          timestamp=ts(seconds=1))
+                          timestamp=ts(seconds=12))
         bad = make_skill_approval(
             rogue, "agent-2", "IMP-ID-003", "b" * 64,
-            timestamp=ts(seconds=2))
+            timestamp=ts(seconds=13))
         try:
             identities.verify_signed_payload(
                 bad, expected_context=CTX_APPROVAL,
-                scope="skill_apply", now=ts(seconds=2))
+                scope="skill_apply", now=ts(seconds=13))
             out("    ERROR: revoked key approval was accepted")
             return 1
         except ValueError as exc:
@@ -581,17 +588,17 @@ def run_identity_demo(out=print) -> int:
         # signatures still verify historically, new key works.
         old_approval = make_skill_approval(
             human, "zyel", "IMP-ID-004", "c" * 64,
-            timestamp=ts(seconds=3))
+            timestamp=ts(seconds=14))
         new_human = KeyPair.generate()
         identities.rotate("zyel", human, new_human,
-                          timestamp=ts(seconds=4))
+                          timestamp=ts(seconds=15))
         stale = make_skill_approval(
             human, "zyel", "IMP-ID-005", "d" * 64,
-            timestamp=ts(seconds=5))
+            timestamp=ts(seconds=16))
         try:
             identities.verify_signed_payload(
                 stale, expected_context=CTX_APPROVAL,
-                scope="skill_apply", now=ts(seconds=5))
+                scope="skill_apply", now=ts(seconds=16))
             out("    ERROR: rotated-out key approval was accepted")
             return 1
         except ValueError as exc:
@@ -601,11 +608,11 @@ def run_identity_demo(out=print) -> int:
             scope="skill_apply", historical=True)
         fresh = make_skill_approval(
             new_human, "zyel", "IMP-ID-006", "e" * 64,
-            timestamp=ts(seconds=5))
+            timestamp=ts(seconds=16))
         identities.verify_signed_payload(
             fresh, expected_context=CTX_APPROVAL,
-            scope="skill_apply", now=ts(seconds=5),
-            consume_nonce=True)
+            scope="skill_apply", now=ts(seconds=16),
+            consume_nonce=True, nonce_signer_keypair=new_human)
         anchor = identities.anchor()
         reloaded = IdentityRegistry(Path(tmp) / "identities.jsonl")
         ok = (identities.verify_chain(anchor=anchor)
@@ -639,7 +646,8 @@ def run_checkpoint_demo(out=print) -> int:
         operator = KeyPair.generate()
         now = datetime.now(timezone.utc).isoformat()
         identities.register("operator", operator, role="human",
-                            scopes=["checkpoint_sign"], timestamp=now)
+                            scopes=["checkpoint_sign"], timestamp=now,
+                            genesis=True)
         stores = {
             "receipts": _demo_records(
                 "receipts", ["claim A accepted", "claim B accepted",
@@ -708,38 +716,75 @@ def run_checkpoint_demo(out=print) -> int:
     return 0
 
 
-def run_verify_bundle(path: str, out=print) -> int:
-    """Verify a proof bundle from the bundle alone. Exit 0 PASS,
-    1 FAIL. Unsigned bundles PASS only as the weaker statement
-    they are, and are labelled as such."""
+def run_verify_bundle(path: str, out=print, *,
+                      fingerprint: str | None = None,
+                      require_signed: bool = False,
+                      previous_path: str | None = None) -> int:
+    """Verify a proof bundle. Exit 0 only on anchored PASS;
+    3 on PASS-UNANCHORED (internally consistent but the verifier
+    has no independent reason to trust the signer/history: pin
+    --fingerprint and/or supply a trusted --previous checkpoint);
+    1 on FAIL. An unanchored bundle never exits 0."""
     try:
         bundle = load_bundle(path)
+        previous = None
+        if previous_path is not None:
+            previous = json.loads(
+                Path(previous_path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         out(f"verify-bundle {path}: FAIL (unreadable: {exc})")
         return 1
-    result = verify_bundle(bundle)
-    out(f"verify-bundle: {result['status']}"
-        + ("" if result["signed"] else " (UNSIGNED, weaker)"))
+    result = verify_bundle(
+        bundle, expected_fingerprint=fingerprint,
+        require_signed=require_signed, previous_checkpoint=previous)
+    label = result["status"]
+    if not result["signed"]:
+        label += " (UNSIGNED, weaker)"
+    elif not result["anchored"]:
+        label += " (signer unanchored: claimed identity unverified)"
+    out(f"verify-bundle: {label}")
     for c in result["checks"]:
         out(f"    {c['status'].upper():4} {c['name']}: {c['detail']}")
-    return 0 if result["status"] == "PASS" else 1
+    return verify_exit_code(result)
 
 
-def run_verify_cycle(path: str, out=print) -> int:
+def run_verify_cycle(path: str, out=print, *,
+                     registry_path: str | None = None,
+                     genesis_fingerprint: str | None = None,
+                     anchor: str | None = None) -> int:
     """Recompute a committed cycle artifact (skills/cycles/*.json).
 
     Exit codes: 0 only on a clean PASS; 3 on
     PASS_WITH_RECONSTRUCTION_GAP (a declared reconstruction is not
     provenance, so automation must never read the gap as a pass);
+    4 on UNVERIFIED (signed approval present but no identity
+    registry supplied via --registry to check it against);
     1 on FAIL; 2 on usage errors."""
     skills = Path(__file__).resolve().parent.parent / "skills"
     try:
         artifact = load_cycle_artifact(path)
         registry = SkillRegistry(skills)
+        identities = None
+        expected_anchor = None
+        if anchor is not None:
+            length, _, head = anchor.partition(":")
+            expected_anchor = (int(length), head)
+        if registry_path is not None:
+            identities = IdentityRegistry(
+                Path(registry_path),
+                expected_anchor=expected_anchor,
+                expected_genesis_fingerprint=genesis_fingerprint)
+        elif genesis_fingerprint is not None or anchor is not None:
+            out("verify-cycle: FAIL (--genesis-fingerprint/--anchor "
+                "need --registry)")
+            return 1
     except (OSError, ValueError) as exc:
         out(f"verify-cycle {path}: FAIL (unreadable: {exc})")
         return 1
-    result = verify_cycle_artifact(artifact, registry)
+    result = verify_cycle_artifact(
+        artifact, registry, identity_registry=identities,
+        expected_registry_anchor=expected_anchor,
+        expected_genesis_fingerprint=genesis_fingerprint)
     prop_id = (artifact.get("proposal") or {}).get("id", "?")
     out(f"verify-cycle {prop_id}: {result['status']}")
     for c in result["checks"]:
@@ -747,8 +792,29 @@ def run_verify_cycle(path: str, out=print) -> int:
     reconstruction = artifact.get("reconstruction")
     if isinstance(reconstruction, dict) and reconstruction.get("note"):
         out(f"    reconstruction: {reconstruction['note']}")
-    return {"PASS": 0, "PASS_WITH_RECONSTRUCTION_GAP": 3}.get(
-        result["status"], 1)
+    return {"PASS": 0, "PASS_WITH_RECONSTRUCTION_GAP": 3,
+            "UNVERIFIED": 4}.get(result["status"], 1)
+
+
+def _parse_flags(args: list[str], value_flags: set[str],
+                 bool_flags: set[str]):
+    """Parse [--flag value] [--bool] after the positional path.
+    Returns (kwargs, ok). Unknown/duplicate/missing-value = usage
+    error, never silently ignored."""
+    kwargs: dict = {}
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in bool_flags and flag not in kwargs:
+            kwargs[flag] = True
+            i += 1
+        elif flag in value_flags and flag not in kwargs \
+                and i + 1 < len(args):
+            kwargs[flag] = args[i + 1]
+            i += 2
+        else:
+            return {}, False
+    return kwargs, True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -769,14 +835,35 @@ def main(argv: list[str] | None = None) -> int:
         return run_identity_demo()
     if argv == ["checkpoint-demo"]:
         return run_checkpoint_demo()
-    if argv[0] == "verify-bundle" and len(argv) == 2:
-        return run_verify_bundle(argv[1])
-    if argv[0] == "verify-cycle" and len(argv) == 2:
-        return run_verify_cycle(argv[1])
+    if argv[0] == "verify-bundle" and len(argv) >= 2:
+        flags, ok = _parse_flags(
+            argv[2:], {"--fingerprint", "--previous"},
+            {"--require-signed"})
+        if ok:
+            return run_verify_bundle(
+                argv[1], fingerprint=flags.get("--fingerprint"),
+                require_signed=bool(flags.get("--require-signed")),
+                previous_path=flags.get("--previous"))
+    if argv[0] == "verify-cycle" and len(argv) >= 2:
+        flags, ok = _parse_flags(
+            argv[2:],
+            {"--registry", "--genesis-fingerprint", "--anchor"},
+            set())
+        if ok:
+            return run_verify_cycle(
+                argv[1], registry_path=flags.get("--registry"),
+                genesis_fingerprint=flags.get(
+                    "--genesis-fingerprint"),
+                anchor=flags.get("--anchor"))
     # Unknown commands and extra arguments are usage errors (exit
     # 2), never silently ignored.
     print("usage: python3 -m evidence_runtime "
-          "[demo|improve-demo|eval|memory-demo|plan-demo|identity-demo|checkpoint-demo|verify-cycle <path>|verify-bundle <path>]",
+          "[demo|improve-demo|eval|memory-demo|plan-demo|"
+          "identity-demo|checkpoint-demo|"
+          "verify-cycle <path> [--registry identities.jsonl] "
+          "[--genesis-fingerprint FP] [--anchor LEN:HEAD]|"
+          "verify-bundle <path> [--fingerprint FP] "
+          "[--require-signed] [--previous checkpoint.json]]",
           file=sys.stderr)
     return 2
 

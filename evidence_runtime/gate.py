@@ -94,6 +94,18 @@ RECOGNISED_EVIDENCE_KINDS = frozenset({
     "witness_report", "plan_report",
 })
 
+# Kinds that only earn credit for one claim type: a plan_report is
+# planner-internal evidence for plan_completed, never generic
+# evidence credit for action_done/fact_asserted/anything else
+# (audit L12). Outside its claim type it is unrecognised.
+CLAIM_TYPE_ONLY_KINDS = {"plan_report": "plan_completed"}
+
+
+def recognised_kinds_for(claim_type: str) -> frozenset:
+    return frozenset(
+        k for k in RECOGNISED_EVIDENCE_KINDS
+        if CLAIM_TYPE_ONLY_KINDS.get(k, claim_type) == claim_type)
+
 _SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 MAX_EVIDENCE_BYTES = 1_048_576
 
@@ -354,11 +366,12 @@ def evaluate(claim: Claim,
                             f"unknown claim type: {claim.claim_type}"))
         return _verdict(claim, checks, decided_at)
 
+    recognised = recognised_kinds_for(claim.claim_type)
     canonical = CANONICAL_REQUIRED_EVIDENCE[claim.claim_type]
     declared = tuple(claim.required_evidence or ())
     required = list(canonical)
     for kind in declared:
-        if kind not in RECOGNISED_EVIDENCE_KINDS:
+        if kind not in recognised:
             checks.append(Check(
                 f"required_evidence:{kind}", "fail",
                 f"unrecognised evidence kind declared: {kind!r}; "
@@ -375,7 +388,7 @@ def evaluate(claim: Claim,
             checks.append(Check(f"evidence:{kind}", "missing",
                                 f"no {kind} evidence attached"))
     if claim.claim_type in ANY_EVIDENCE_CLAIM_TYPES and not required:
-        if present & RECOGNISED_EVIDENCE_KINDS:
+        if present & recognised:
             checks.append(Check("evidence:any", "pass",
                                 "recognised evidence attached"))
         else:
@@ -392,7 +405,7 @@ def evaluate(claim: Claim,
                                 "duplicate evidence id"))
             continue
         seen_ids.add(ref.id)
-        if ref.kind not in RECOGNISED_EVIDENCE_KINDS:
+        if ref.kind not in recognised:
             checks.append(Check(
                 f"integrity:{ref.id}", "fail",
                 f"unrecognised evidence kind: {ref.kind!r}"))

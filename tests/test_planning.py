@@ -556,3 +556,268 @@ def test_plan_demo_cli_exit_zero():
 
 def test_plan_demo_extra_args_usage_error():
     assert main(["plan-demo", "extra"]) == 2
+
+
+# --- replay re-derivation (M9/L12): forged hash-chained logs -----------
+# The forge helper recomputes every hash (claim, verdict, receipt,
+# event chain) exactly as the audit triggers did, so only semantic
+# re-derivation on load can catch these logs.
+
+def _rechain_events(events):
+    import copy as _copy  # noqa: F401  (events are already copies)
+    from evidence_runtime.planning import _event_hash
+    from evidence_runtime.schema import GENESIS
+    prev = GENESIS
+    receipt_prev = GENESIS
+    receipt_seq = 0
+    for i, event in enumerate(events, start=1):
+        event["seq"] = i
+        event["id"] = f"evt-{i:06d}"
+        event["prev_hash"] = prev
+        if event["claim"] is not None:
+            receipt_seq += 1
+            claim, verdict, receipt = (event["claim"],
+                                       event["verdict"],
+                                       event["receipt"])
+            verdict["claim_id"] = claim["id"]
+            verdict["claim_hash"] = sha256_hex(canonical(
+                {k: v for k, v in claim.items() if k != "created_at"}))
+            receipt["seq"] = receipt_seq
+            receipt["claim_id"] = claim["id"]
+            receipt["outcome"] = verdict["outcome"]
+            receipt["prev_hash"] = receipt_prev
+            receipt["verdict_hash"] = sha256_hex(canonical(
+                {k: v for k, v in verdict.items()
+                 if k != "decided_at"}))
+            receipt["hash"] = sha256_hex(canonical(
+                {k: receipt[k] for k in
+                 ("seq", "claim_id", "outcome", "verdict_hash",
+                  "prev_hash", "recorded_at")}))
+            receipt_prev = receipt["hash"]
+        event["hash"] = _event_hash(event)
+        prev = event["hash"]
+    return events
+
+
+def _forge_plan_log(tmp_path, planner, mutate):
+    import copy
+    events = copy.deepcopy(planner.audit_trail())
+    mutate(events)
+    _rechain_events(events)
+    path = tmp_path / "forged-plans.jsonl"
+    path.write_text("".join(
+        json.dumps(e, sort_keys=True) + "\n" for e in events))
+    return path
+
+
+def _pass_checks(*names):
+    return [{"name": n, "status": "pass", "detail": "forged"}
+            for n in names]
+
+
+def test_forged_zero_evidence_accepted_step_fails_load(tmp_path):
+    planner = Planner()
+    make_plan(planner)
+    planner.claim_step("PLAN-1", "a", claimed_at=T0)  # NEEDS_EVIDENCE
+
+    def mutate(events):
+        verdict = events[1]["verdict"]
+        verdict["outcome"] = "ACCEPTED"
+        verdict["checks"] = _pass_checks("evidence:commit")
+        verdict["rationale"] = "action_done: all deterministic checks pass"
+
+    with pytest.raises(ValueError, match="no evidence"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+def test_forged_accepted_missing_canonical_kind_fails_load(tmp_path):
+    planner = Planner()
+    make_plan(planner)
+    claim_ok(planner, "a")
+    evidence, data = ev("e-b1")  # commit only; bug_fixed also needs
+    planner.claim_step("PLAN-1", "b", claimed_at=T0,  # test_report
+                       evidence=evidence, evidence_data=data)
+
+    def mutate(events):
+        verdict = events[2]["verdict"]
+        verdict["outcome"] = "ACCEPTED"
+        verdict["checks"] = _pass_checks(
+            "evidence:commit", "evidence:test_report",
+            "integrity:e-b1", "content:commit")
+        verdict["rationale"] = "bug_fixed: all deterministic checks pass"
+
+    with pytest.raises(ValueError, match="canonical/required"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+def test_forged_accepted_unrecognised_kind_fails_load(tmp_path):
+    planner = Planner()
+    make_plan(planner, steps=[step("a")])
+    evidence, data = ev("e1", "banana", b"banana")
+    planner.claim_step("PLAN-1", "a", claimed_at=T0,
+                       evidence=evidence, evidence_data=data)
+
+    def mutate(events):
+        verdict = events[1]["verdict"]
+        verdict["outcome"] = "ACCEPTED"
+        verdict["checks"] = _pass_checks(
+            "evidence:any", "integrity:e1", "content:banana")
+        verdict["rationale"] = "action_done: all deterministic checks pass"
+
+    with pytest.raises(ValueError, match="unrecognised"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+def test_forged_completion_accepted_over_pending_fails_load(tmp_path):
+    planner = Planner()
+    make_plan(planner)
+    planner.file_completion("PLAN-1", filed_at=T0)  # NEEDS, all PENDING
+
+    def mutate(events):
+        verdict = events[1]["verdict"]
+        verdict["outcome"] = "ACCEPTED"
+        verdict["checks"] = _pass_checks(
+            "evidence:plan_report", "integrity:plan:PLAN-1:report",
+            "content:plan_report")
+        verdict["rationale"] = \
+            "plan_completed: all deterministic checks pass"
+
+    with pytest.raises(ValueError, match="does not re-derive"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+def test_forged_completion_report_all_accepted_fails_load(tmp_path):
+    planner = Planner()
+    make_plan(planner)
+    planner.file_completion("PLAN-1", filed_at=T0)
+
+    def mutate(events):
+        event = events[1]
+        for s in event["report"]["steps"]:
+            s["outcome"] = "ACCEPTED"
+            s["verdict_hash"] = "a" * 64
+        blob = canonical(event["report"]).encode()
+        ref = event["claim"]["evidence"][0]
+        ref["sha256"] = sha256_hex(blob)
+        ref["size_bytes"] = len(blob)
+        verdict = event["verdict"]
+        verdict["outcome"] = "ACCEPTED"
+        verdict["checks"] = _pass_checks(
+            "evidence:plan_report", "integrity:plan:PLAN-1:report",
+            "content:plan_report")
+        verdict["rationale"] = \
+            "plan_completed: all deterministic checks pass"
+
+    with pytest.raises(ValueError, match="does not match replayed"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+@pytest.mark.parametrize("outcome,why", [
+    ("NEEDS_EVIDENCE", "evidence is missing or unverifiable"),
+    ("REJECTED", "a deterministic check failed"),
+])
+def test_forged_outcome_check_mismatch_fails_load(tmp_path, outcome,
+                                                  why):
+    planner = Planner()
+    make_plan(planner)
+    claim_ok(planner, "a")  # legit ACCEPTED, all checks pass
+
+    def mutate(events):
+        verdict = events[1]["verdict"]
+        verdict["outcome"] = outcome
+        verdict["rationale"] = f"action_done: {why}"
+
+    with pytest.raises(ValueError, match="does not re-derive"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+def test_forged_completion_after_accepted_fails_load(tmp_path):
+    import copy
+    planner = Planner()
+    make_plan(planner, steps=[step("a", required=["commit"])])
+    claim_ok(planner, "a")
+    planner.file_completion("PLAN-1", filed_at=T0)
+
+    def mutate(events):
+        extra = copy.deepcopy(events[-1])
+        seq = len(events) + 1
+        extra["claim"]["id"] = f"PLAN-1:completion:{seq}"
+        extra["claim"]["action"]["id"] = f"act-{seq:06d}"
+        events.append(extra)
+
+    with pytest.raises(ValueError, match="after ACCEPTED"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+def test_forged_actor_mismatch_fails_load(tmp_path):
+    planner = Planner()
+    make_plan(planner)
+    claim_ok(planner, "a")
+
+    def mutate(events):
+        events[1]["actor"] = "mallory"  # claim actor stays agent-a
+
+    with pytest.raises(ValueError, match="do not re-derive"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+def test_plan_report_step_evidence_refused_live_and_replay(tmp_path):
+    from evidence_runtime import validate_plan
+    planner = Planner()
+    make_plan(planner, steps=[step("a")])
+    blob = canonical({"plan_id": "P", "steps": [
+        {"step_id": "a", "outcome": "ACCEPTED",
+         "verdict_hash": "a" * 64}]}).encode()
+    evidence, data = ev("r1", "plan_report", blob)
+    with pytest.raises(ValueError, match="plan_report"):
+        planner.claim_step("PLAN-1", "a", claimed_at=T0,
+                           evidence=evidence, evidence_data=data)
+    assert len(planner.audit_trail()) == 1  # no event recorded
+    with pytest.raises(ValueError, match="plan_report"):
+        validate_plan({"id": "P", "goal": "g", "created_by": "a",
+                       "created_at": T0, "supersedes": None,
+                       "steps": [step("a", required=["plan_report"])]})
+
+    claim_ok(planner, "a")
+
+    def mutate(events):
+        events[1]["claim"]["evidence"][0]["kind"] = "plan_report"
+        for check in events[1]["verdict"]["checks"]:
+            if check["name"] == "content:commit":
+                check["name"] = "content:plan_report"
+
+    with pytest.raises(ValueError, match="plan_report"):
+        Planner(_forge_plan_log(tmp_path, planner, mutate))
+
+
+def test_legit_mixed_log_reloads_and_verifies(tmp_path):
+    path = tmp_path / "plans.jsonl"
+    planner = Planner(path)
+    make_plan(planner)
+    assert planner.file_completion(
+        "PLAN-1", filed_at=T0).outcome is Outcome.NEEDS_EVIDENCE
+    planner.claim_step("PLAN-1", "a", claimed_at=T0)  # blocked
+    claim_ok(planner, "a")
+    claim_ok(planner, "b")
+    claim_ok(planner, "c")
+    assert planner.file_completion(
+        "PLAN-1", filed_at=T0).outcome is Outcome.ACCEPTED
+    anchor = planner.anchor()
+    reloaded = Planner(path)
+    assert reloaded.verify_chain(anchor=anchor)
+    assert reloaded.get_plan("PLAN-1").status == "completed"
+    assert reloaded.get_plan("PLAN-1").completion_filed is True
+
+    # Rejected step + REJECTED completion also replay cleanly.
+    path2 = tmp_path / "plans2.jsonl"
+    planner2 = Planner(path2)
+    make_plan(planner2)
+    evidence, _ = ev()
+    planner2.claim_step("PLAN-1", "a", claimed_at=T0,
+                        evidence=evidence,
+                        evidence_data={"e1": b"b" * 40})
+    assert planner2.file_completion(
+        "PLAN-1", filed_at=T0).outcome is Outcome.REJECTED
+    reloaded2 = Planner(path2)
+    assert reloaded2.verify_chain()
+    assert reloaded2.get_plan("PLAN-1").status == "failed"

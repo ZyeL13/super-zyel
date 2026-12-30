@@ -287,3 +287,26 @@ def test_budget_nan_and_inf_fail():
         action = Action(id="a", actor="x", kind="payment",
                         metadata={"amount": amount})
         assert policy.check(action).status == "fail", amount
+
+
+def test_plan_report_only_earns_credit_for_plan_completed():
+    # Audit L12: plan_report is planner-internal; a fabricated blob
+    # must not mint generic evidence credit for other claim types.
+    import json as _json
+    blob = _json.dumps({"plan_id": "P1", "steps": [
+        {"step_id": "s1", "outcome": "ACCEPTED",
+         "verdict_hash": "a" * 64}]}).encode()
+    ref = EvidenceRef.from_bytes(id="ev1", kind="plan_report",
+                                 source="mallory", data=blob,
+                                 captured_at=T0)
+    for claim_type in ("action_done", "fact_asserted"):
+        claim = make_claim(evidence=[ref], claim_type=claim_type,
+                           required=())
+        verdict = evaluate(claim, {"ev1": blob},
+                           known_types=(claim_type,))
+        assert verdict.outcome is Outcome.REJECTED, claim_type
+    claim = make_claim(evidence=[ref], claim_type="plan_completed",
+                       required=())
+    verdict = evaluate(claim, {"ev1": blob},
+                       known_types=("plan_completed",))
+    assert verdict.outcome is Outcome.ACCEPTED

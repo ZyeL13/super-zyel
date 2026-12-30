@@ -39,6 +39,26 @@ Honest limits, plainly:
 - Registration is first-come: whoever registers an identity id with
   a key owns it in this registry. Binding an id to a real-world
   person is an out-of-band act this module cannot perform.
+- Registration grants NOTHING. The role/scopes in a register event
+  are asserted/requested only; the identity starts ``unprivileged``
+  with no scopes. Authority takes effect only via a ``grant`` event
+  signed by an identity already holding the granted
+  ``identity_admin`` scope (revoked via ``revoke_grant``). The one
+  exception is genesis: the first registration in an empty registry
+  may explicitly claim ``genesis=True`` and receives every scope +
+  role ``human``; it is marked in the event and replay refuses a
+  genesis claim anywhere else. Whoever creates the registry and
+  registers first IS the trust anchor -- pin it with
+  ``expected_genesis_fingerprint`` / ``expected_anchor`` (prefix
+  anchor) in every consumer, or a substituted registry file with a
+  substituted genesis is indistinguishable from the real one.
+- Event timestamps are signer-asserted. Replay enforces
+  non-decreasing recorded_at (strict monotonicity, no skew
+  allowance: a single registry is written by one operator clock;
+  multi-writer clock skew will fail load rather than silently
+  reorder authority), and authorization is evaluated as of the
+  asserted signing time. Historical verification therefore proves
+  "authorized at the signer-asserted time", never wall-clock truth.
 """
 from __future__ import annotations
 
@@ -328,6 +348,9 @@ KNOWN_SCOPES = frozenset({
     "identity_admin", "checkpoint_sign",
 })
 ROLES = frozenset({"human", "agent"})
+# Effective role of an identity nobody has granted anything to.
+UNPRIVILEGED = "unprivileged"
+EFFECTIVE_ROLES = ROLES | {UNPRIVILEGED}
 MAX_EVENTS = 10_000
 MAX_EVENT_BYTES = 262_144
 MAX_STORE_BYTES = 16 * 1024 * 1024
@@ -338,7 +361,8 @@ _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 _EVENT_KINDS = {"register", "rotate", "revoke", "delegate",
-                "revoke_delegation", "nonce_use"}
+                "revoke_delegation", "nonce_use", "grant",
+                "revoke_grant"}
 _EVENT_KEYS = {"seq", "id", "kind", "recorded_at", "data", "signer_id",
                "signer_fingerprint", "signature", "nonce", "signed_at",
                "prev_hash", "hash"}
@@ -352,6 +376,10 @@ CTX_DELEGATE = "super-zyel/identity/delegate/v1"
 CTX_REVOKE_DELEGATION = "super-zyel/identity/revoke-delegation/v1"
 CTX_APPROVAL = "super-zyel/skill-apply-approval/v1"
 CTX_VERDICT = "super-zyel/verdict/v1"
+CTX_GRANT = "super-zyel/identity/grant/v1"
+CTX_REVOKE_GRANT = "super-zyel/identity/revoke-grant/v1"
+CTX_NONCE_USE = "super-zyel/identity/nonce-use/v1"
+CTX_ROTATE_NEW_KEY = "super-zyel/identity/rotate-new-key/v1"
 
 
 def _parse_iso(value) -> datetime | None:
@@ -470,17 +498,37 @@ def _validate_signed_shape(signed) -> dict:
     return signed
 
 
+def _check_public_key_hex(value) -> str:
+    """32-byte hex encoding a real, non-small-order curve point.
+
+    Registration/rotation accepting an identity-point or non-curve
+    key creates an identity nobody can sign for (lockout) or that
+    degenerate signatures verify against; refuse at admission."""
+    if not isinstance(value, str) or not _HEX64_RE.match(value):
+        raise ValueError("public_key must be 32-byte hex")
+    try:
+        point = _decode_point(bytes.fromhex(value))
+    except ValueError as exc:
+        raise ValueError(f"public_key is not a curve point: {exc}")
+    if _points_equal(_scalar_mult(point, 8), _IDENTITY_POINT):
+        raise ValueError("public_key is a small-order point")
+    return value
+
+
 @dataclass
 class Identity:
     id: str
-    role: str
-    scopes: tuple
+    role: str              # EFFECTIVE role (granted), not asserted
+    scopes: tuple          # EFFECTIVE scopes (granted), not requested
     created_at: str
     expires_at: str | None
     recovery_id: str | None
     status: str            # active | revoked
     keys: tuple            # tuple of key dicts, oldest first
     revoked_at: str | None = None
+    asserted_role: str = UNPRIVILEGED
+    requested_scopes: tuple = ()
+    genesis: bool = False
 
     @property
     def current_key(self) -> dict | None:
@@ -505,10 +553,21 @@ class IdentityRegistry:
     state share the single replay path.
     """
 
-    def __init__(self, path: str | Path | None = None):
+    def __init__(self, path: str | Path | None = None, *,
+                 expected_anchor=None,
+                 expected_genesis_fingerprint: str | None = None):
+        """expected_anchor is a PREFIX anchor (length, head_hash as
+        returned by anchor() at pin time): the loaded log must
+        contain that exact event at that seq, and may have grown
+        since. expected_genesis_fingerprint pins the genesis
+        identity's key. Either mismatch raises (fail closed): a
+        substituted registry is refused, not silently trusted."""
         self.path: Path | None = None
         self._events: list[dict] = []
         self._state = self._empty_state()
+        self.expected_anchor = expected_anchor
+        self.expected_genesis_fingerprint = \
+            expected_genesis_fingerprint
         if path is not None:
             if not isinstance(path, (str, Path)):
                 raise ValueError("identity store path must be str/Path")
@@ -516,6 +575,56 @@ class IdentityRegistry:
             self._guard_path()
             if self.path.exists():
                 self._load()
+        self.check_expected()
+
+    @property
+    def genesis_fingerprint(self) -> str | None:
+        for identity in self._state["identities"].values():
+            if identity.get("genesis"):
+                return identity["keys"][0]["fingerprint"]
+        return None
+
+    def check_expected(self, *, expected_anchor=None,
+                       expected_genesis_fingerprint: str | None = None
+                       ) -> None:
+        """Raise ValueError unless the registry matches the pins
+        (constructor pins when arguments are omitted). Consumers
+        call this at use time so an in-memory swap/tamper after
+        construction is also caught."""
+        anchor = self.expected_anchor if expected_anchor is None \
+            else expected_anchor
+        genesis_fp = self.expected_genesis_fingerprint \
+            if expected_genesis_fingerprint is None \
+            else expected_genesis_fingerprint
+        if genesis_fp is not None:
+            if not isinstance(genesis_fp, str) or \
+                    not _HASH_RE.match(genesis_fp):
+                raise ValueError(
+                    "expected_genesis_fingerprint must be sha256 hex")
+            if self.genesis_fingerprint != genesis_fp:
+                raise ValueError(
+                    "identity registry genesis fingerprint does not "
+                    "match the pinned expectation (substituted "
+                    "registry refused)")
+        if anchor is not None:
+            if not isinstance(anchor, (tuple, list)) \
+                    or len(anchor) != 2:
+                raise ValueError("expected_anchor must be (length, head)")
+            length, head = anchor
+            if type(length) is not int or length < 0 or \
+                    not isinstance(head, str) or \
+                    not _HASH_RE.match(head):
+                raise ValueError("expected_anchor is malformed")
+            if length > len(self._events):
+                raise ValueError(
+                    "identity registry is shorter than the pinned "
+                    "anchor (truncated/substituted registry refused)")
+            actual = self._events[length - 1]["hash"] if length \
+                else GENESIS
+            if actual != head:
+                raise ValueError(
+                    "identity registry does not contain the pinned "
+                    "anchor event (rewritten registry refused)")
 
     @staticmethod
     def _empty_state() -> dict:
@@ -634,6 +743,7 @@ class IdentityRegistry:
     def _replay(self, events: list[dict]) -> dict:
         state = self._empty_state()
         prev_hash = GENESIS
+        prev_recorded_at = None
         for i, event in enumerate(events, start=1):
             if not isinstance(event, dict) or set(event) != _EVENT_KEYS:
                 raise ValueError(
@@ -648,6 +758,15 @@ class IdentityRegistry:
                     f"unknown identity event kind: {event['kind']!r}")
             recorded_at = _check_timestamp(
                 "event.recorded_at", event["recorded_at"])
+            # Strict monotonicity (signer-asserted clock): a
+            # backdated event appended after later authority changes
+            # would rewrite who held what when. Fail load instead.
+            if prev_recorded_at is not None and \
+                    _parse_iso(recorded_at) < prev_recorded_at:
+                raise ValueError(
+                    "identity event timestamps are not monotonic "
+                    "non-decreasing (backdated event refused)")
+            prev_recorded_at = _parse_iso(recorded_at)
             if event["signed_at"] != recorded_at:
                 raise ValueError(
                     "identity event signed_at must equal recorded_at")
@@ -715,28 +834,100 @@ class IdentityRegistry:
                 "event signer is not the identity's current key")
         return identity, key
 
+    # -- effective-authority intervals (grant history) -------------
+    @staticmethod
+    def _scope_at(identity: dict, scope: str, at: datetime) -> bool:
+        return any(iv["scope"] == scope
+                   and _parse_iso(iv["from"]) <= at
+                   and (iv["to"] is None or at < _parse_iso(iv["to"]))
+                   for iv in identity["scope_intervals"])
+
+    @staticmethod
+    def _role_at(identity: dict, at: datetime) -> str:
+        for iv in identity["role_intervals"]:
+            if _parse_iso(iv["from"]) <= at and \
+                    (iv["to"] is None or at < _parse_iso(iv["to"])):
+                return iv["role"]
+        return UNPRIVILEGED
+
+    @staticmethod
+    def _live_at(identity: dict, at: datetime) -> bool:
+        """Existed, unexpired, and not yet revoked at `at`
+        (signer-asserted times). Historical use before a later
+        revocation stays valid; use at/after it does not."""
+        if _parse_iso(identity["created_at"]) > at:
+            return False
+        if identity["expires_at"] is not None and \
+                at >= _parse_iso(identity["expires_at"]):
+            return False
+        if identity["revoked_at"] is not None and \
+                at >= _parse_iso(identity["revoked_at"]):
+            return False
+        return True
+
+    @staticmethod
+    def _sync_effective(identity: dict) -> None:
+        identity["scopes"] = sorted(
+            iv["scope"] for iv in identity["scope_intervals"]
+            if iv["to"] is None)
+        open_role = [iv["role"] for iv in identity["role_intervals"]
+                     if iv["to"] is None]
+        identity["role"] = open_role[-1] if open_role else UNPRIVILEGED
+
+    def _require_admin_signer(self, state, event):
+        """Event signer must hold GRANTED identity_admin at the
+        event time. This is the gate registration cannot pass:
+        nobody self-issues a grant, because the first grant can
+        only come from genesis (or an admin genesis created)."""
+        identity, key = self._require_current_signer(
+            state, event, event["signer_id"])
+        at = _parse_iso(event["recorded_at"])
+        if not self._live_at(identity, at):
+            raise ValueError("grant signer is expired/revoked")
+        if not self._scope_at(identity, "identity_admin", at):
+            raise ValueError(
+                "grant/revoke_grant must be signed by an identity "
+                "holding granted identity_admin scope")
+        return identity, key
+
     def _replay_register(self, state, event):
         data = event["data"]
         if set(data) != {"identity_id", "public_key", "role", "scopes",
-                         "expires_at", "recovery_id"}:
+                         "expires_at", "recovery_id", "genesis"}:
             raise ValueError("register event data has the wrong shape")
         identity_id = _check_id("identity_id", data["identity_id"])
         if identity_id in state["identities"]:
             raise ValueError(f"identity already registered: {identity_id}")
+        # Casefold-unique: ZYEL cannot squat beside zyel.
+        if any(existing.casefold() == identity_id.casefold()
+               for existing in state["identities"]):
+            raise ValueError(
+                f"identity id case-variant already registered: "
+                f"{identity_id}")
         if data["role"] not in ROLES:
             raise ValueError(f"unknown role: {data['role']!r}")
-        scopes = _check_scopes(data["scopes"], allow_empty=True)
-        if data["scopes"] != scopes:
+        # Asserted/requested only: validated for shape, NEVER
+        # effective without a later admin-signed grant (genesis
+        # excepted, below).
+        requested = _check_scopes(data["scopes"], allow_empty=True)
+        if data["scopes"] != requested:
             raise ValueError("register scopes must be sorted/unique")
+        if type(data["genesis"]) is not bool:
+            raise ValueError("register genesis must be a bool")
+        genesis = data["genesis"]
+        if genesis:
+            if event["seq"] != 1 or state["identities"]:
+                raise ValueError(
+                    "genesis registration is only valid as the first "
+                    "event in an empty registry")
+            if data["role"] != "human":
+                raise ValueError("genesis identity must assert human")
         _check_expiry(data["expires_at"], after=event["recorded_at"])
         if data["recovery_id"] is not None:
             _check_id("recovery_id", data["recovery_id"])
-            if data["recovery_id"] == identity_id:
+            if data["recovery_id"].casefold() == identity_id.casefold():
                 raise ValueError("recovery identity cannot be itself")
-        public_key_hex = data["public_key"]
-        if not isinstance(public_key_hex, str) or \
-                not _HEX64_RE.match(public_key_hex):
-            raise ValueError("public_key must be 32-byte hex")
+        public_key_hex = _check_public_key_hex(data["public_key"])
         # Proof of possession: the new key signs its own registration.
         if event["signer_id"] != identity_id:
             raise ValueError("registration must be self-signed")
@@ -746,29 +937,149 @@ class IdentityRegistry:
             if any(k["fingerprint"] == fp for k in other["keys"]):
                 raise ValueError(
                     "public key already registered to another identity")
-        state["identities"][identity_id] = {
-            "id": identity_id, "role": data["role"],
-            "scopes": scopes, "created_at": event["recorded_at"],
-            "expires_at": data["expires_at"],
+        at = event["recorded_at"]
+        identity = {
+            "id": identity_id, "role": UNPRIVILEGED, "scopes": [],
+            "asserted_role": data["role"],
+            "requested_scopes": requested, "genesis": genesis,
+            "created_at": at, "expires_at": data["expires_at"],
             "recovery_id": data["recovery_id"], "status": "active",
             "revoked_at": None,
+            "scope_intervals": [],
+            "role_intervals": [{"role": UNPRIVILEGED, "from": at,
+                                "to": None}],
             "keys": [{"public_key": public_key_hex, "fingerprint": fp,
-                      "status": "active",
-                      "valid_from": event["recorded_at"],
+                      "status": "active", "valid_from": at,
                       "valid_until": None}]}
+        if genesis:
+            identity["scope_intervals"] = [
+                {"scope": scope, "from": at, "to": None}
+                for scope in sorted(KNOWN_SCOPES)]
+            identity["role_intervals"] = [
+                {"role": "human", "from": at, "to": None}]
+            self._sync_effective(identity)
+        state["identities"][identity_id] = identity
+
+    def _replay_grant(self, state, event):
+        data = event["data"]
+        if set(data) != {"identity_id", "scopes", "role", "reason"}:
+            raise ValueError("grant event data has the wrong shape")
+        if not isinstance(data["reason"], str) or \
+                len(data["reason"]) > MAX_FIELD_CHARS:
+            raise ValueError("grant reason must be a short string")
+        _admin, key = self._require_admin_signer(state, event)
+        target = self._identity_or_raise(state, data["identity_id"])
+        at = _parse_iso(event["recorded_at"])
+        if target["status"] != "active" or \
+                not self._live_at(target, at):
+            raise ValueError("grant target is not a live identity")
+        scopes = _check_scopes(data["scopes"], allow_empty=True)
+        if data["scopes"] != scopes:
+            raise ValueError("grant scopes must be sorted/unique")
+        if data["role"] is not None and \
+                data["role"] not in EFFECTIVE_ROLES:
+            raise ValueError(f"unknown role: {data['role']!r}")
+        if not scopes and data["role"] is None:
+            raise ValueError("grant must grant scopes and/or a role")
+        self._verify_event_signature(event, CTX_GRANT,
+                                     key["public_key"])
+        for scope in scopes:
+            if not self._scope_at(target, scope, at):
+                target["scope_intervals"].append(
+                    {"scope": scope, "from": event["recorded_at"],
+                     "to": None})
+        if data["role"] is not None and \
+                self._role_at(target, at) != data["role"]:
+            for iv in target["role_intervals"]:
+                if iv["to"] is None:
+                    iv["to"] = event["recorded_at"]
+            target["role_intervals"].append(
+                {"role": data["role"], "from": event["recorded_at"],
+                 "to": None})
+        self._sync_effective(target)
+
+    def _replay_revoke_grant(self, state, event):
+        data = event["data"]
+        if set(data) != {"identity_id", "scopes", "reset_role",
+                         "reason"}:
+            raise ValueError(
+                "revoke_grant event data has the wrong shape")
+        if not isinstance(data["reason"], str) or \
+                len(data["reason"]) > MAX_FIELD_CHARS:
+            raise ValueError("revoke_grant reason must be short")
+        if type(data["reset_role"]) is not bool:
+            raise ValueError("reset_role must be a bool")
+        _admin, key = self._require_admin_signer(state, event)
+        target = self._identity_or_raise(state, data["identity_id"])
+        at = _parse_iso(event["recorded_at"])
+        scopes = _check_scopes(data["scopes"], allow_empty=True)
+        if data["scopes"] != scopes:
+            raise ValueError("revoke_grant scopes sorted/unique")
+        if not scopes and not data["reset_role"]:
+            raise ValueError(
+                "revoke_grant must revoke scopes and/or reset role")
+        for scope in scopes:
+            if not self._scope_at(target, scope, at):
+                raise ValueError(
+                    f"identity does not hold granted scope {scope!r}")
+        if "identity_admin" in scopes:
+            admins = [i for i in state["identities"].values()
+                      if i["status"] == "active"
+                      and self._scope_at(i, "identity_admin", at)]
+            if len(admins) <= 1:
+                raise ValueError(
+                    "refusing to revoke the last identity_admin "
+                    "(registry would become ungrantable)")
+        self._verify_event_signature(event, CTX_REVOKE_GRANT,
+                                     key["public_key"])
+        for iv in target["scope_intervals"]:
+            if iv["to"] is None and iv["scope"] in scopes:
+                iv["to"] = event["recorded_at"]
+        if data["reset_role"] and \
+                self._role_at(target, at) != UNPRIVILEGED:
+            for iv in target["role_intervals"]:
+                if iv["to"] is None:
+                    iv["to"] = event["recorded_at"]
+            target["role_intervals"].append(
+                {"role": UNPRIVILEGED, "from": event["recorded_at"],
+                 "to": None})
+        self._sync_effective(target)
 
     def _replay_rotate(self, state, event):
         data = event["data"]
-        if set(data) != {"identity_id", "new_public_key"}:
+        if set(data) != {"identity_id", "new_public_key",
+                         "new_key_proof"}:
             raise ValueError("rotate event data has the wrong shape")
         identity, old_key = self._require_current_signer(
             state, event, data["identity_id"])
+        new_hex = _check_public_key_hex(data["new_public_key"])
         self._verify_event_signature(
             event, CTX_ROTATE, old_key["public_key"])
-        new_hex = data["new_public_key"]
-        if not isinstance(new_hex, str) or not _HEX64_RE.match(new_hex):
-            raise ValueError("new_public_key must be 32-byte hex")
+        # Proof of possession by the NEW key over the rotation
+        # payload: rotating to an unowned/degenerate key (lockout)
+        # is refused even with a valid old-key signature.
+        proof = data["new_key_proof"]
+        if not isinstance(proof, dict) or set(proof) != {
+                "nonce", "timestamp", "signature"}:
+            raise ValueError("new_key_proof has the wrong shape")
+        _check_text("new_key_proof.nonce", proof["nonce"], 256)
+        if proof["timestamp"] != event["recorded_at"]:
+            raise ValueError(
+                "new_key_proof timestamp must equal event time")
+        if not isinstance(proof["signature"], str) or \
+                not _HEX128_RE.match(proof["signature"]):
+            raise ValueError("new_key_proof signature must be hex")
         new_fp = fingerprint(bytes.fromhex(new_hex))
+        proof_message = signed_payload_bytes(
+            CTX_ROTATE_NEW_KEY, data["identity_id"], new_fp,
+            {"identity_id": data["identity_id"],
+             "old_fingerprint": old_key["fingerprint"],
+             "new_public_key": new_hex},
+            proof["nonce"], proof["timestamp"])
+        if not ed25519_verify(bytes.fromhex(new_hex), proof_message,
+                              bytes.fromhex(proof["signature"])):
+            raise ValueError(
+                "rotation lacks proof of possession by the new key")
         for other in state["identities"].values():
             if any(k["fingerprint"] == new_fp for k in other["keys"]):
                 raise ValueError(
@@ -796,8 +1107,20 @@ class IdentityRegistry:
         elif identity["recovery_id"] is not None and \
                 signer_id == identity["recovery_id"]:
             signer = self._identity_or_raise(state, signer_id)
-            if signer["status"] != "active":
-                raise ValueError("recovery identity is not active")
+            at = _parse_iso(event["recorded_at"])
+            # Expired/revoked recovery cannot revoke, and the
+            # recovery role must be GRANTED human (or the signer
+            # holds identity_admin): an asserted role confers
+            # nothing (H1/L2).
+            if signer["status"] != "active" or \
+                    not self._live_at(signer, at):
+                raise ValueError(
+                    "recovery identity is not active/live")
+            if self._role_at(signer, at) != "human" and \
+                    not self._scope_at(signer, "identity_admin", at):
+                raise ValueError(
+                    "recovery identity lacks granted human role / "
+                    "identity_admin scope")
         else:
             raise ValueError(
                 "revocation must be signed by the identity itself or "
@@ -810,36 +1133,82 @@ class IdentityRegistry:
         identity["status"] = "revoked"
         identity["revoked_at"] = event["recorded_at"]
 
-    def _grantable_scopes(self, state, identity_id: str,
-                          at: datetime) -> set:
-        """Scopes an identity may delegate at a moment: its direct
-        scopes, plus delegated scopes whose delegation explicitly
-        allows re-delegation. Anything else would be escalation."""
-        identity = state["identities"][identity_id]
-        grantable = set(identity["scopes"])
+    def _chain_root(self, state, delegation: dict, scope: str,
+                    at: datetime, *, ignore_uses: bool = False):
+        """Walk a delegation chain to its root at time `at`.
+
+        Every link must exist already (created_at <= at: a
+        future/retroactive delegation authorizes nothing), be
+        unexpired and unrevoked at `at`, have uses left, and have a
+        live delegator; the root delegator must hold the scope as a
+        GRANTED direct scope at `at`. Returns the root delegator
+        id, or None when any link fails. Times are
+        signer-asserted."""
+        seen = set()
+        link = delegation
+        while True:
+            if link["id"] in seen:
+                return None
+            seen.add(link["id"])
+            if scope not in link["scope"]:
+                return None
+            if _parse_iso(link["created_at"]) > at:
+                return None
+            if _parse_iso(link["expires_at"]) <= at:
+                return None
+            if link["revoked_at"] is not None and \
+                    at >= _parse_iso(link["revoked_at"]):
+                return None
+            if not ignore_uses and link["max_uses"] is not None \
+                    and link["uses"] >= link["max_uses"]:
+                return None
+            delegator = state["identities"].get(link["delegator_id"])
+            if delegator is None or \
+                    not self._live_at(delegator, at):
+                return None
+            parent_id = link["parent_delegation_id"]
+            if parent_id is None:
+                if not self._scope_at(delegator, scope, at):
+                    return None
+                return link["delegator_id"]
+            parent = state["delegations"].get(parent_id)
+            if parent is None or \
+                    parent["delegate_id"] != link["delegator_id"] or \
+                    not parent["can_redelegate"]:
+                return None
+            if _parse_iso(link["expires_at"]) > \
+                    _parse_iso(parent["expires_at"]):
+                return None
+            link = parent
+
+    def _delegation_source(self, state, delegator_id: str,
+                           scope: list, at: datetime):
+        """Parent delegation id supplying `scope`, or None when the
+        delegator holds every scope as granted direct scope.
+        Mixed direct+delegated sourcing is refused: one authority
+        source per delegation keeps the chain auditable."""
+        delegator = state["identities"][delegator_id]
+        if all(self._scope_at(delegator, s, at) for s in scope):
+            return None
         for delegation in state["delegations"].values():
-            if delegation["delegate_id"] != identity_id:
-                continue
-            if delegation["revoked"] or \
+            if delegation["delegate_id"] != delegator_id or \
                     not delegation["can_redelegate"]:
                 continue
-            if _parse_iso(delegation["expires_at"]) <= at:
+            if not set(scope) <= set(delegation["scope"]):
                 continue
-            if delegation["max_uses"] is not None \
-                    and delegation["uses"] >= delegation["max_uses"]:
-                continue
-            delegator = state["identities"].get(
-                delegation["delegator_id"])
-            if delegator is None or delegator["status"] != "active":
-                continue
-            grantable.update(delegation["scope"])
-        return grantable
+            if all(self._chain_root(state, delegation, s, at)
+                   is not None for s in scope):
+                return delegation["id"]
+        raise ValueError(
+            f"delegation scope {scope} exceeds delegator's granted "
+            f"scope / live re-delegable delegation "
+            f"(privilege escalation refused)")
 
     def _replay_delegate(self, state, event):
         data = event["data"]
         if set(data) != {"delegation_id", "delegator_id", "delegate_id",
                          "scope", "expires_at", "max_uses",
-                         "can_redelegate"}:
+                         "can_redelegate", "parent_delegation_id"}:
             raise ValueError("delegate event data has the wrong shape")
         delegation_id = _check_id("delegation_id", data["delegation_id"])
         if delegation_id in state["delegations"]:
@@ -855,23 +1224,37 @@ class IdentityRegistry:
         if data["scope"] != scope:
             raise ValueError("delegation scope must be sorted/unique")
         at = _parse_iso(event["recorded_at"])
-        if delegator["expires_at"] is not None and \
-                _parse_iso(delegator["expires_at"]) <= at:
-            raise ValueError("delegator identity is expired")
+        if not self._live_at(delegator, at):
+            raise ValueError("delegator identity is expired/revoked")
+        if not self._live_at(delegate, at):
+            raise ValueError("delegate identity is expired/revoked")
         _check_expiry(data["expires_at"], after=event["recorded_at"])
+        if delegator["expires_at"] is not None and \
+                _parse_iso(data["expires_at"]) > \
+                _parse_iso(delegator["expires_at"]):
+            raise ValueError(
+                "delegation expiry exceeds delegator identity expiry")
         if data["max_uses"] is not None and (
                 type(data["max_uses"]) is not int
                 or data["max_uses"] < 1):
             raise ValueError("max_uses must be a positive int or null")
         if type(data["can_redelegate"]) is not bool:
             raise ValueError("can_redelegate must be a bool")
-        grantable = self._grantable_scopes(
-            state, data["delegator_id"], at)
-        if not set(scope) <= grantable:
+        # Authority source is recomputed, not trusted from the
+        # event: direct granted scope, or one live re-delegable
+        # parent delegation whose whole chain is valid now.
+        parent_id = self._delegation_source(
+            state, data["delegator_id"], scope, at)
+        if data["parent_delegation_id"] != parent_id:
             raise ValueError(
-                f"delegation scope {scope} exceeds delegator's "
-                f"grantable scope {sorted(grantable)} "
-                f"(privilege escalation refused)")
+                "delegation parent_delegation_id does not match "
+                "the recomputed authority source")
+        if parent_id is not None:
+            parent = state["delegations"][parent_id]
+            if _parse_iso(data["expires_at"]) > \
+                    _parse_iso(parent["expires_at"]):
+                raise ValueError(
+                    "child delegation expiry exceeds parent expiry")
         self._verify_event_signature(
             event, CTX_DELEGATE, key["public_key"])
         state["delegations"][delegation_id] = {
@@ -881,7 +1264,9 @@ class IdentityRegistry:
             "expires_at": data["expires_at"],
             "max_uses": data["max_uses"], "uses": 0,
             "can_redelegate": data["can_redelegate"],
-            "created_at": event["recorded_at"], "revoked": False}
+            "parent_delegation_id": parent_id,
+            "created_at": event["recorded_at"], "revoked": False,
+            "revoked_at": None}
 
     def _replay_revoke_delegation(self, state, event):
         data = event["data"]
@@ -898,54 +1283,169 @@ class IdentityRegistry:
         self._verify_event_signature(
             event, CTX_REVOKE_DELEGATION, key["public_key"])
         delegation["revoked"] = True
+        delegation["revoked_at"] = event["recorded_at"]
+
+    def _authorize_state(self, state, identity_id: str, scope: str,
+                         at: datetime, *, ignore_uses: bool = False):
+        """(delegation_id|None, root_id) or raise. Direct granted
+        scope first; skill_apply additionally requires granted
+        human role directly, or a delegation chain rooted at a
+        granted-human identity (explicit delegation from a human).
+        An agent-role identity with a granted skill_apply scope
+        still cannot approve on its own."""
+        identity = state["identities"][identity_id]
+        if not self._live_at(identity, at):
+            raise ValueError(
+                f"identity {identity_id} is not live at use time")
+        if self._scope_at(identity, scope, at):
+            if scope != "skill_apply" or \
+                    self._role_at(identity, at) == "human":
+                return None, identity_id
+        for delegation in state["delegations"].values():
+            if delegation["delegate_id"] != identity_id:
+                continue
+            root = self._chain_root(
+                state, delegation, scope, at,
+                ignore_uses=ignore_uses)
+            if root is None:
+                continue
+            if scope == "skill_apply" and self._role_at(
+                    state["identities"][root], at) != "human":
+                continue
+            return delegation["id"], root
+        raise ValueError(
+            f"identity {identity_id} holds no {scope!r} authority "
+            f"(granted directly or by live delegation chain"
+            + (", rooted at a granted human" if scope == "skill_apply"
+               else "") + ")")
 
     def _replay_nonce_use(self, state, event):
+        # Authenticated like every other event: signed by the
+        # approver's own key (the key that signed the payload being
+        # consumed) over all committed fields. A forged nonce_use
+        # appended to the file fails load; it cannot burn nonces,
+        # exhaust delegations, or fabricate recorded_nonce_ok.
         data = event["data"]
         if set(data) != {"identity_id", "nonce", "context",
-                         "payload_hash", "delegation_id", "scope"}:
+                         "payload_hash", "delegation_id", "scope",
+                         "signed_at", "signer_fingerprint"}:
             raise ValueError("nonce_use event data has the wrong shape")
-        self._identity_or_raise(state, data["identity_id"])
+        identity = self._identity_or_raise(state, data["identity_id"])
         if event["signer_id"] != data["identity_id"]:
             raise ValueError("nonce_use signer must be the identity")
+        if data["signer_fingerprint"] != event["signer_fingerprint"]:
+            raise ValueError(
+                "nonce_use signer fingerprint mismatch")
         _check_text("nonce", data["nonce"], 256)
         _check_text("context", data["context"])
+        _check_timestamp("signed_at", data["signed_at"])
         if not isinstance(data["payload_hash"], str) or \
                 not _HASH_RE.match(data["payload_hash"]):
             raise ValueError("payload_hash must be sha256 hex")
         if data["scope"] is not None and \
                 data["scope"] not in KNOWN_SCOPES:
             raise ValueError("nonce_use scope is unknown")
+        recorded_at = _parse_iso(event["recorded_at"])
+        signed_at = _parse_iso(data["signed_at"])
+        if signed_at > recorded_at:
+            raise ValueError(
+                "nonce_use recorded before the payload was signed")
+        if not self._live_at(identity, recorded_at):
+            raise ValueError(
+                "nonce_use identity is not live at record time")
+        key = next((k for k in identity["keys"]
+                    if k["fingerprint"]
+                    == event["signer_fingerprint"]), None)
+        if key is None:
+            raise ValueError(
+                "nonce_use signer key is not registered to the "
+                "identity")
+        if recorded_at < _parse_iso(key["valid_from"]) or \
+                (key["valid_until"] is not None and
+                 recorded_at >= _parse_iso(key["valid_until"])):
+            raise ValueError(
+                "nonce_use signer key was not valid at record time")
+        self._verify_event_signature(
+            event, CTX_NONCE_USE, key["public_key"])
         nonce_key = f"{data['identity_id']}\n{data['nonce']}"
         if nonce_key in state["nonces"]:
             raise ValueError("nonce already used (replay)")
+        if data["scope"] is not None:
+            # The recorded consumption must itself have been
+            # authorized when signed AND when recorded, via exactly
+            # the delegation it names (or direct scope).
+            for at in (signed_at, recorded_at):
+                if data["delegation_id"] is None:
+                    if not self._scope_at(
+                            identity, data["scope"], at) or (
+                            data["scope"] == "skill_apply" and
+                            self._role_at(identity, at) != "human"):
+                        raise ValueError(
+                            "nonce_use claims direct authority the "
+                            "identity did not hold")
+                else:
+                    delegation = state["delegations"].get(
+                        data["delegation_id"])
+                    if delegation is None or \
+                            delegation["delegate_id"] != \
+                            data["identity_id"]:
+                        raise ValueError(
+                            "nonce_use names an unknown/foreign "
+                            "delegation")
+                    root = self._chain_root(
+                        state, delegation, data["scope"], at)
+                    if root is None or (
+                            data["scope"] == "skill_apply" and
+                            self._role_at(
+                                state["identities"][root], at)
+                            != "human"):
+                        raise ValueError(
+                            "nonce_use delegation chain was not "
+                            "authorized at sign/record time")
+        elif data["delegation_id"] is not None:
+            raise ValueError(
+                "nonce_use without scope cannot name a delegation")
         if data["delegation_id"] is not None:
-            delegation = state["delegations"].get(data["delegation_id"])
-            if delegation is None:
-                raise ValueError("nonce_use names unknown delegation")
-            if delegation["delegate_id"] != data["identity_id"]:
-                raise ValueError(
-                    "nonce_use delegation belongs to another identity")
-            delegation["uses"] += 1
-            if delegation["max_uses"] is not None and \
-                    delegation["uses"] > delegation["max_uses"]:
-                raise ValueError("delegation max_uses exceeded")
+            # Every link in the chain spends a use.
+            link = state["delegations"][data["delegation_id"]]
+            seen = set()
+            while link is not None and link["id"] not in seen:
+                seen.add(link["id"])
+                link["uses"] += 1
+                if link["max_uses"] is not None and \
+                        link["uses"] > link["max_uses"]:
+                    raise ValueError("delegation max_uses exceeded")
+                parent_id = link["parent_delegation_id"]
+                link = state["delegations"].get(parent_id) \
+                    if parent_id else None
         state["nonces"][nonce_key] = {
             "payload_hash": data["payload_hash"],
             "context": data["context"],
             "delegation_id": data["delegation_id"],
-            "scope": data["scope"],
+            "scope": data["scope"], "signed_at": data["signed_at"],
+            "signer_fingerprint": data["signer_fingerprint"],
             "recorded_at": event["recorded_at"]}
 
     # -- public lifecycle API ------------------------------------------
     def register(self, identity_id: str, keypair: KeyPair, *,
                  role: str, scopes, expires_at: str | None = None,
                  recovery_id: str | None = None,
-                 timestamp: str | None = None) -> Identity:
+                 timestamp: str | None = None,
+                 genesis: bool = False) -> Identity:
         """Register an identity, self-signed by its key (proof of
         possession). First-come: binding the id to a real person is
-        out-of-band."""
+        out-of-band.
+
+        ``role``/``scopes`` are ASSERTED/REQUESTED only and confer
+        no authority: the identity starts unprivileged with no
+        scopes until an identity_admin holder signs a grant().
+        ``genesis=True`` is valid only as the first registration in
+        an empty registry and receives every scope + role human;
+        that identity is the registry's trust anchor."""
         if not isinstance(keypair, KeyPair):
             raise ValueError("keypair must be a KeyPair")
+        if type(genesis) is not bool:
+            raise ValueError("genesis must be a bool")
         timestamp = timestamp or now_iso()
         _check_timestamp("timestamp", timestamp)
         data = {"identity_id": _check_id("identity_id", identity_id),
@@ -953,7 +1453,7 @@ class IdentityRegistry:
                 "role": role, "scopes": _check_scopes(
                     scopes, allow_empty=True),
                 "expires_at": _check_expiry(expires_at, after=timestamp),
-                "recovery_id": recovery_id}
+                "recovery_id": recovery_id, "genesis": genesis}
         if role not in ROLES:
             raise ValueError(f"unknown role: {role!r}")
         signed = make_signed_payload(
@@ -962,16 +1462,75 @@ class IdentityRegistry:
         self._append("register", data, signed, timestamp)
         return self.get(identity_id)
 
-    def rotate(self, identity_id: str, old_keypair: KeyPair,
-               new_keypair: KeyPair, *,
-               timestamp: str | None = None) -> Identity:
-        """Rotate to a new key, signed by the old key. Signatures by
-        the old key timestamped before rotation still verify
-        historically; new approvals from it are rejected."""
+    def grant(self, admin_id: str, admin_keypair: KeyPair,
+              identity_id: str, scopes, *,
+              role: str | None = None, reason: str = "",
+              timestamp: str | None = None) -> Identity:
+        """Grant scopes and/or an effective role, signed by an
+        identity holding GRANTED identity_admin. An admin may
+        grant itself more (it is already the operator); a
+        non-admin cannot self-grant. Granting is additive for
+        scopes; role replaces the effective role."""
+        if not isinstance(admin_keypair, KeyPair):
+            raise ValueError("admin_keypair must be a KeyPair")
         timestamp = timestamp or now_iso()
         _check_timestamp("timestamp", timestamp)
         data = {"identity_id": _check_id("identity_id", identity_id),
-                "new_public_key": new_keypair.public_key.hex()}
+                "scopes": _check_scopes(scopes, allow_empty=True),
+                "role": role, "reason": reason}
+        signed = make_signed_payload(
+            admin_keypair, _check_id("admin_id", admin_id),
+            CTX_GRANT, data, timestamp=timestamp)
+        self._append("grant", data, signed, timestamp)
+        return self.get(identity_id)
+
+    def revoke_grant(self, admin_id: str, admin_keypair: KeyPair,
+                     identity_id: str, scopes, *,
+                     reset_role: bool = False, reason: str = "",
+                     timestamp: str | None = None) -> Identity:
+        """Revoke granted scopes (and optionally reset the
+        effective role to unprivileged), signed by an
+        identity_admin holder. The last identity_admin cannot be
+        revoked."""
+        if not isinstance(admin_keypair, KeyPair):
+            raise ValueError("admin_keypair must be a KeyPair")
+        timestamp = timestamp or now_iso()
+        _check_timestamp("timestamp", timestamp)
+        data = {"identity_id": _check_id("identity_id", identity_id),
+                "scopes": _check_scopes(scopes, allow_empty=True),
+                "reset_role": reset_role, "reason": reason}
+        signed = make_signed_payload(
+            admin_keypair, _check_id("admin_id", admin_id),
+            CTX_REVOKE_GRANT, data, timestamp=timestamp)
+        self._append("revoke_grant", data, signed, timestamp)
+        return self.get(identity_id)
+
+    def rotate(self, identity_id: str, old_keypair: KeyPair,
+               new_keypair: KeyPair, *,
+               timestamp: str | None = None) -> Identity:
+        """Rotate to a new key, signed by the old key AND by the
+        new key (proof of possession). Signatures by the old key
+        timestamped before rotation still verify historically; new
+        approvals from it are rejected."""
+        if not isinstance(old_keypair, KeyPair) or \
+                not isinstance(new_keypair, KeyPair):
+            raise ValueError("keypairs must be KeyPair")
+        timestamp = timestamp or now_iso()
+        _check_timestamp("timestamp", timestamp)
+        _check_id("identity_id", identity_id)
+        proof_nonce = secrets.token_hex(16)
+        proof_message = signed_payload_bytes(
+            CTX_ROTATE_NEW_KEY, identity_id, new_keypair.fingerprint,
+            {"identity_id": identity_id,
+             "old_fingerprint": old_keypair.fingerprint,
+             "new_public_key": new_keypair.public_key.hex()},
+            proof_nonce, timestamp)
+        data = {"identity_id": identity_id,
+                "new_public_key": new_keypair.public_key.hex(),
+                "new_key_proof": {
+                    "nonce": proof_nonce, "timestamp": timestamp,
+                    "signature":
+                        new_keypair.sign(proof_message).hex()}}
         signed = make_signed_payload(
             old_keypair, identity_id, CTX_ROTATE, data,
             timestamp=timestamp)
@@ -1001,18 +1560,29 @@ class IdentityRegistry:
                  can_redelegate: bool = False,
                  timestamp: str | None = None) -> dict:
         """Delegate scoped authority, signed by the delegator.
-        Scope can never exceed what the delegator itself holds
-        (directly, or via a re-delegable delegation)."""
+        Scope can never exceed what the delegator itself holds as
+        GRANTED direct scope, or via one live re-delegable
+        delegation (recorded as the parent link; the whole chain
+        is re-validated at every use). Child expiry may not exceed
+        the parent delegation's expiry."""
         timestamp = timestamp or now_iso()
         _check_timestamp("timestamp", timestamp)
+        _check_id("delegator_id", delegator_id)
+        if delegator_id not in self._state["identities"]:
+            raise ValueError(f"unknown identity: {delegator_id}")
+        scope_list = _check_scopes(scope)
+        parent_id = self._delegation_source(
+            self._state, delegator_id, scope_list,
+            _parse_iso(timestamp))
         data = {"delegation_id": _check_id(
                     "delegation_id", delegation_id),
-                "delegator_id": _check_id("delegator_id", delegator_id),
+                "delegator_id": delegator_id,
                 "delegate_id": _check_id("delegate_id", delegate_id),
-                "scope": _check_scopes(scope),
+                "scope": scope_list,
                 "expires_at": _check_expiry(expires_at, after=timestamp),
                 "max_uses": max_uses,
-                "can_redelegate": can_redelegate}
+                "can_redelegate": can_redelegate,
+                "parent_delegation_id": parent_id}
         if data["expires_at"] is None:
             raise ValueError("delegation must expire")
         signed = make_signed_payload(
@@ -1049,7 +1619,10 @@ class IdentityRegistry:
             expires_at=raw["expires_at"],
             recovery_id=raw["recovery_id"], status=raw["status"],
             keys=tuple(dict(k) for k in raw["keys"]),
-            revoked_at=raw["revoked_at"])
+            revoked_at=raw["revoked_at"],
+            asserted_role=raw["asserted_role"],
+            requested_scopes=tuple(raw["requested_scopes"]),
+            genesis=raw["genesis"])
 
     def identities(self) -> list[Identity]:
         return [self.get(i) for i in sorted(self._state["identities"])]
@@ -1061,35 +1634,32 @@ class IdentityRegistry:
 
     # -- authorization + signed payload verification -------------------
     def _authorize(self, identity_id: str, scope: str,
-                   at: datetime, *, ignore_uses: bool = False) -> str | None:
-        """Delegation id used, or None for direct scope. Raises
-        ValueError when the identity holds no such authority at `at`.
-        Revoked/expired delegators kill their delegations."""
-        state = self._state
-        identity = state["identities"][identity_id]
-        if scope in identity["scopes"]:
-            return None
-        for delegation in state["delegations"].values():
-            if delegation["delegate_id"] != identity_id:
-                continue
-            if scope not in delegation["scope"] or delegation["revoked"]:
-                continue
-            if _parse_iso(delegation["expires_at"]) <= at:
-                continue
-            if not ignore_uses and delegation["max_uses"] is not None \
-                    and delegation["uses"] >= delegation["max_uses"]:
-                continue
-            delegator = state["identities"].get(
-                delegation["delegator_id"])
-            if delegator is None or delegator["status"] != "active":
-                continue
-            if delegator["expires_at"] is not None and \
-                    _parse_iso(delegator["expires_at"]) <= at:
-                continue
-            return delegation["id"]
-        raise ValueError(
-            f"identity {identity_id} holds no {scope!r} authority "
-            f"(directly or by live delegation)")
+                   at: datetime, *, ignore_uses: bool = False):
+        """(delegation_id|None, root_id). Raises ValueError when
+        the identity holds no such authority at `at`: granted
+        direct scope, or a delegation whose FULL chain is live at
+        `at` and rooted at a granted scope holder."""
+        return self._authorize_state(
+            self._state, identity_id, scope, at,
+            ignore_uses=ignore_uses)
+
+    def authorize(self, identity_id: str, scope: str, *,
+                  at: str | None = None) -> dict:
+        """Public authority check for consumers (e.g. checkpoint
+        signing): granted scope directly or by live delegation
+        chain at `at` (default now). Raises ValueError otherwise."""
+        if scope not in KNOWN_SCOPES:
+            raise ValueError(f"unknown scope: {scope!r}")
+        if identity_id not in self._state["identities"]:
+            raise ValueError(f"unregistered identity: {identity_id}")
+        at_dt = _parse_iso(at) if at is not None else \
+            datetime.now(timezone.utc)
+        if at_dt is None:
+            raise ValueError("at must be an ISO timestamp with tz")
+        delegation_id, root = self._authorize(
+            identity_id, scope, at_dt)
+        return {"identity_id": identity_id, "scope": scope,
+                "delegation_id": delegation_id, "root_id": root}
 
     def verify_signed_payload(
             self, signed, *, expected_context: str,
@@ -1099,21 +1669,27 @@ class IdentityRegistry:
             window_seconds: int = DEFAULT_WINDOW_SECONDS,
             historical: bool = False,
             consume_nonce: bool = False,
-            recorded_nonce_ok: bool = False) -> dict:
+            recorded_nonce_ok: bool = False,
+            nonce_signer_keypair: KeyPair | None = None) -> dict:
         """Verify a signed payload against the registry.
 
         Checks shape, context, exact fields (when given), known
         identity + key, signature, timestamp window, key validity
         at signing time (rotated-out keys only verify signatures
         timestamped before rotation), revocation/expiry, scope
-        authorization (direct or delegated), and nonce replay.
-        consume_nonce records the nonce in the event log (and counts
-        a delegation use); recorded_nonce_ok instead requires the
-        nonce to already be recorded for this exact payload, which
-        is how a committed cycle artifact is re-verified.
-        historical=True verifies an old signature as of its own
-        timestamp instead of demanding freshness. Returns
-        {identity_id, fingerprint, delegation_id, scope}."""
+        authorization (GRANTED direct scope, or a delegation chain
+        live in full at signing time; skill_apply also requires
+        granted human role or a human-rooted chain), and nonce
+        replay. consume_nonce records an AUTHENTICATED nonce_use
+        event signed by the approver's own key, so
+        nonce_signer_keypair (the keypair that signed `signed`)
+        is required with it; recorded_nonce_ok instead requires
+        the nonce to already be recorded for this exact payload by
+        such an authenticated event, which is how a committed
+        cycle artifact is re-verified. historical=True verifies an
+        old signature as of its signer-asserted timestamp instead
+        of demanding freshness. Returns {identity_id, fingerprint,
+        delegation_id, root_id, scope, timestamp_basis}."""
         _validate_signed_shape(signed)
         if signed["context"] != expected_context:
             raise ValueError(
@@ -1171,23 +1747,35 @@ class IdentityRegistry:
                 now_dt >= _parse_iso(raw["expires_at"]):
             raise ValueError("identity is expired")
         delegation_id = None
+        root_id = identity_id
         if scope is not None:
-            # Historical verification asks "was this authorized
-            # when signed", so current use-counts (which include
-            # this very use) must not retroactively exhaust it.
-            delegation_id = self._authorize(
+            # Historical verification asks "was this authorized at
+            # the signer-asserted signing time", so current
+            # use-counts (which include this very use) must not
+            # retroactively exhaust it. A delegation/grant created
+            # after signing does not authorize it; a future-dated
+            # one does not authorize use now.
+            delegation_id, root_id = self._authorize(
                 identity_id, scope, signed_at,
                 ignore_uses=historical or recorded_nonce_ok)
-            if not historical and delegation_id is not None:
-                # A delegation live at signing but dead now cannot
+            if not historical:
+                # Authority live at signing but dead now cannot
                 # authorize a fresh action.
                 self._authorize(identity_id, scope, now_dt)
         payload_hash = sha256_hex(message)
         nonce_key = f"{identity_id}\n{signed['nonce']}"
         recorded = self._state["nonces"].get(nonce_key)
         if recorded_nonce_ok:
+            # Recorded entries are authenticated by construction:
+            # replay verified the approver-key signature over the
+            # nonce_use event before this state existed.
             if recorded is None or \
-                    recorded["payload_hash"] != payload_hash:
+                    recorded["payload_hash"] != payload_hash or \
+                    recorded["context"] != signed["context"] or \
+                    recorded["signer_fingerprint"] != \
+                    signed["fingerprint"] or \
+                    (scope is not None
+                     and recorded["scope"] != scope):
                 raise ValueError(
                     "nonce was not recorded for this payload in the "
                     "identity log")
@@ -1195,25 +1783,36 @@ class IdentityRegistry:
         elif recorded is not None:
             raise ValueError("nonce already used (replay refused)")
         if consume_nonce:
+            if historical:
+                raise ValueError(
+                    "historical verification cannot consume a nonce")
+            if not isinstance(nonce_signer_keypair, KeyPair) or \
+                    nonce_signer_keypair.fingerprint != \
+                    signed["fingerprint"]:
+                raise ValueError(
+                    "consume_nonce requires nonce_signer_keypair: "
+                    "the approver keypair that signed the payload "
+                    "(nonce_use events are authenticated)")
+            recorded_at = now if now is not None else now_iso()
+            if _parse_iso(recorded_at) < signed_at:
+                recorded_at = signed["timestamp"]
             data = {"identity_id": identity_id,
                     "nonce": signed["nonce"],
                     "context": signed["context"],
                     "payload_hash": payload_hash,
-                    "delegation_id": delegation_id, "scope": scope}
-            # The nonce_use event carries the original signature;
-            # replay checks uniqueness, not re-verification.
-            event_signed = {
-                "identity_id": identity_id,
-                "fingerprint": signed["fingerprint"],
-                "context": signed["context"], "fields": data,
-                "nonce": signed["nonce"],
-                "timestamp": signed["timestamp"],
-                "signature": signed["signature"]}
+                    "delegation_id": delegation_id, "scope": scope,
+                    "signed_at": signed["timestamp"],
+                    "signer_fingerprint": signed["fingerprint"]}
+            event_signed = make_signed_payload(
+                nonce_signer_keypair, identity_id, CTX_NONCE_USE,
+                data, timestamp=recorded_at)
             self._append("nonce_use", data, event_signed,
-                         signed["timestamp"])
+                         recorded_at)
         return {"identity_id": identity_id,
                 "fingerprint": signed["fingerprint"],
-                "delegation_id": delegation_id, "scope": scope}
+                "delegation_id": delegation_id, "root_id": root_id,
+                "scope": scope,
+                "timestamp_basis": "signer-asserted"}
 
 
 # ------------------------------------------------------------------

@@ -35,13 +35,32 @@ a new gated assertion naming the superseded fact id and a reason.
 The superseded fact stays in the store, marked superseded, never
 deleted. Re-asserting the same value is corroboration, counted per
 distinct source; the same source repeating itself does not inflate
-anything.
+anything. Source distinctness is normalised (strip + casefold), so
+"alice", "Alice", and " alice " are one corroborator, not three;
+the source string itself is recorded as asserted. Subject/predicate
+matching stays exact (see honest limits).
 
 Confidence is derived, never self-reported (a caller-supplied
 confidence is refused): base 0.50 for one distinct evidence kind,
 0.65 for two, 0.75 for three or more, +0.10 per corroborating
-distinct source beyond the first, capped at 0.95; contested facts
-are capped at 0.40; unverified entries are 0.0.
+distinct source beyond the first, capped at 0.95; contested and
+superseded facts are capped at 0.40 (a superseded value never reads
+as high-confidence, however corroborated it once was); unverified
+entries are 0.0.
+
+Replay does not trust recorded verdicts or record kinds: loading
+re-derives the gate check skeleton and outcome from each recorded
+claim/evidence shape and replays the record-kind semantics against
+the facts derived so far (an ACCEPTED assert/corroborate/supersede
+needs recognised evidence; a corroborate must name an existing,
+active fact with exactly matching subject/predicate/value; a
+supersede must name an existing, active fact with matching
+subject/predicate and a different value; fact_id must be the id the
+live classification would have derived). A forged hash-chained
+append that violates any of these fails load instead of counting.
+``plan_report`` evidence is refused here: it is planner-internal
+completion evidence, and a fabricated report blob must not mint
+evidence-kind credit for a fact assertion.
 
 Honest limits, plainly: provenance proves who asserted a fact and
 which evidence hashes were presented, not that the fact is true.
@@ -53,8 +72,10 @@ Conflict detection is exact subject+predicate matching only; there
 is no NLP entailment, synonym, or unit-normalisation layer, so
 "version is 0.1.1" and "release is v0.1.1" do not collide here.
 Evidence kinds are the gate's recognised kinds (commit,
-test_report, eval_report, market_snapshot, witness_report); a
-generic document kind does not exist yet. The store file is
+test_report, eval_report, market_snapshot, witness_report;
+plan_report is refused, see above); a generic document kind does
+not exist yet. The source/actor string is an attestation recorded
+as asserted, not identity-bound. The store file is
 append-only by construction and hash-chained, but without an
 externally stored anchor a full rewrite is undetectable from the
 file alone, exactly like the receipt ledger.
@@ -68,8 +89,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from .gate import (DEFAULT_CLAIM_TYPES, RECOGNISED_EVIDENCE_KINDS,
-                   evaluate, strict_json)
+from .gate import (ANY_EVIDENCE_CLAIM_TYPES,
+                   CANONICAL_REQUIRED_EVIDENCE, DEFAULT_CLAIM_TYPES,
+                   RECOGNISED_EVIDENCE_KINDS, evaluate, strict_json)
 from .ledger import ReceiptLedger
 from .schema import (GENESIS, Action, Claim, EvidenceRef, Outcome,
                      Receipt, Verdict, canonical, now_iso, sha256_hex)
@@ -87,6 +109,28 @@ _RECORD_KINDS = {"assert", "assert_unverified", "reject",
 _RECORD_KEYS = {"seq", "id", "kind", "subject", "predicate", "value",
                 "source", "asserted_at", "claim", "verdict", "receipt",
                 "fact_id", "supersedes", "reason", "prev_hash", "hash"}
+_CLAIM_KEYS = {"id", "action", "claim_type", "statement",
+               "required_evidence", "evidence", "created_at"}
+_ACTION_KEYS = {"id", "actor", "kind", "description", "metadata"}
+_EVIDENCE_KEYS = {"id", "kind", "source", "sha256", "size_bytes",
+                  "captured_at", "metadata"}
+_VERDICT_KEYS = {"outcome", "claim_id", "claim_hash", "checks",
+                 "evidence_refs", "rationale", "decided_at"}
+_CHECK_KEYS = {"name", "status", "detail"}
+_RECEIPT_KEYS = {"seq", "claim_id", "outcome", "verdict_hash",
+                 "prev_hash", "recorded_at", "hash"}
+_METADATA_KEYS = {"subject", "predicate", "value", "source",
+                  "supersedes"}
+# Content checks that may legitimately be "missing" (witness
+# REVIEW); every other kind's content check is pass/fail.
+# plan_report is refused in memory entirely, so it never appears.
+_CONTENT_MISSING_KINDS = {"witness_report"}
+
+
+def _normalise_source(source: str) -> str:
+    """Corroboration distinctness key: strip + casefold, so source
+    string variants of one producer cannot inflate confidence."""
+    return source.strip().casefold()
 
 
 def _is_iso_ts(value) -> bool:
@@ -174,6 +218,163 @@ class AssertResult:
     fact: MemoryFact | None = None
 
 
+def _validate_claim_shape(claim) -> None:
+    """Exact claim/action/evidence shape, mirroring gate.evaluate's
+    shape rules (strings, int size, dict metadata)."""
+    if not isinstance(claim, dict) or set(claim) != _CLAIM_KEYS:
+        raise ValueError(
+            f"claim must have exactly {sorted(_CLAIM_KEYS)}")
+    for name in ("id", "claim_type", "statement"):
+        if not isinstance(claim[name], str):
+            raise ValueError(f"claim.{name} must be a string")
+    if not _is_iso_ts(claim["created_at"]):
+        raise ValueError("claim.created_at must be an ISO timestamp")
+    action = claim["action"]
+    if not isinstance(action, dict) or set(action) != _ACTION_KEYS \
+            or not all(isinstance(action[f], str)
+                       for f in ("id", "actor", "kind", "description")) \
+            or not isinstance(action["metadata"], dict):
+        raise ValueError("claim.action is malformed")
+    if not isinstance(claim["required_evidence"], list) or not all(
+            isinstance(k, str) for k in claim["required_evidence"]):
+        raise ValueError("claim.required_evidence must be a list of str")
+    if not isinstance(claim["evidence"], list):
+        raise ValueError("claim.evidence must be a list")
+    for ref in claim["evidence"]:
+        if not isinstance(ref, dict) or set(ref) != _EVIDENCE_KEYS \
+                or not all(isinstance(ref[f], str)
+                           for f in ("id", "kind", "source", "sha256",
+                                     "captured_at")) \
+                or type(ref["size_bytes"]) is not int \
+                or ref["size_bytes"] < 0 \
+                or not isinstance(ref["metadata"], dict):
+            raise ValueError("evidence ref is malformed")
+
+
+def _rederive_verdict(claim: dict, verdict: dict) -> None:
+    """Re-derive the gate's check skeleton and outcome from the
+    recorded claim/evidence shape; the recorded verdict must match.
+
+    Mirrors gate.evaluate check generation for fact_asserted (the
+    any-recognised-kind canonical bar, no declared requirements on
+    the live path). Evidence bytes are not in the store, so an
+    integrity/content status is constrained to what the recorded
+    shape allows (integrity cannot pass for an unrecognised kind, a
+    malformed hash, a duplicate id, or zero-size evidence), and the
+    outcome must equal the outcome those statuses derive. ACCEPTED
+    additionally requires non-empty recognised evidence."""
+    claim_type = claim["claim_type"]
+    if claim_type != CLAIM_TYPE:
+        raise ValueError(f"unknown claim type in log: {claim_type!r}")
+    evidence = claim["evidence"]
+    present = {ref["kind"] for ref in evidence}
+    required = list(CANONICAL_REQUIRED_EVIDENCE[claim_type])
+    skeleton: list[tuple[str, frozenset]] = []
+    for kind in claim["required_evidence"]:
+        if kind not in RECOGNISED_EVIDENCE_KINDS:
+            skeleton.append((f"required_evidence:{kind}",
+                             frozenset({"fail"})))
+        elif kind not in required:
+            required.append(kind)
+    for kind in required:
+        skeleton.append((f"evidence:{kind}", frozenset(
+            {"pass"} if kind in present else {"missing"})))
+    if claim_type in ANY_EVIDENCE_CLAIM_TYPES and not required:
+        skeleton.append(("evidence:any", frozenset(
+            {"pass"} if present & RECOGNISED_EVIDENCE_KINDS
+            else {"missing"})))
+    outcome = verdict.get("outcome")
+    if outcome == "ACCEPTED":
+        if not evidence:
+            raise ValueError(
+                "ACCEPTED fact with no evidence: the canonical bar "
+                "requires at least one recognised evidence kind")
+        for ref in evidence:
+            if ref["kind"] not in RECOGNISED_EVIDENCE_KINDS:
+                raise ValueError(
+                    "ACCEPTED fact carries unrecognised evidence "
+                    f"kind {ref['kind']!r}")
+            if not _HASH_RE.match(ref["sha256"]) \
+                    or ref["size_bytes"] <= 0:
+                raise ValueError(
+                    "ACCEPTED fact evidence has a malformed hash "
+                    "commitment or zero size")
+        missing = [k for k in required if k not in present]
+        if missing:
+            raise ValueError(
+                "ACCEPTED fact missing required evidence kinds: "
+                f"{missing}")
+        if len({ref["id"] for ref in evidence}) != len(evidence):
+            raise ValueError(
+                "ACCEPTED fact carries duplicate evidence ids")
+    checks = verdict.get("checks")
+    if not isinstance(checks, list) or not checks or not all(
+            isinstance(c, dict) and set(c) == _CHECK_KEYS
+            and isinstance(c["name"], str)
+            and isinstance(c["detail"], str)
+            and c["status"] in ("pass", "fail", "missing")
+            for c in checks):
+        raise ValueError("verdict checks are malformed")
+    idx = 0
+
+    def take(name: str, allowed: frozenset) -> str:
+        nonlocal idx
+        if idx >= len(checks) or checks[idx]["name"] != name \
+                or checks[idx]["status"] not in allowed:
+            raise ValueError(
+                f"verdict checks do not re-derive from the claim: "
+                f"expected {name} in {sorted(allowed)} at check "
+                f"{idx}, got "
+                f"{checks[idx] if idx < len(checks) else None!r}")
+        status = checks[idx]["status"]
+        idx += 1
+        return status
+
+    for name, allowed in skeleton:
+        take(name, allowed)
+    seen_ids: set[str] = set()
+    for ref in evidence:
+        if ref["id"] in seen_ids:
+            take(f"integrity:{ref['id']}", frozenset({"fail"}))
+            continue
+        seen_ids.add(ref["id"])
+        if ref["kind"] not in RECOGNISED_EVIDENCE_KINDS \
+                or not _HASH_RE.match(ref["sha256"]):
+            allowed = frozenset({"fail"})
+        elif ref["size_bytes"] == 0:
+            allowed = frozenset({"missing", "fail"})
+        else:
+            allowed = frozenset({"pass", "missing", "fail"})
+        status = take(f"integrity:{ref['id']}", allowed)
+        if status == "pass":
+            content_allowed = frozenset(
+                {"pass", "fail", "missing"}
+                if ref["kind"] in _CONTENT_MISSING_KINDS
+                else {"pass", "fail"})
+            take(f"content:{ref['kind']}", content_allowed)
+    if idx != len(checks):
+        raise ValueError(
+            "verdict carries checks the gate would not produce for "
+            "this claim")
+    statuses = [c["status"] for c in checks]
+    if "fail" in statuses:
+        derived, why = "REJECTED", "a deterministic check failed"
+    elif "missing" in statuses:
+        derived, why = ("NEEDS_EVIDENCE",
+                        "evidence is missing or unverifiable")
+    else:
+        derived, why = "ACCEPTED", "all deterministic checks pass"
+    if outcome != derived:
+        raise ValueError(
+            f"verdict outcome {outcome!r} does not re-derive from "
+            f"its checks and evidence shape ({derived!r})")
+    if verdict.get("evidence_refs") != [ref["id"] for ref in evidence]:
+        raise ValueError("verdict evidence_refs do not name the claim "
+                         "evidence")
+    if verdict.get("rationale") != f"{claim_type}: {why}":
+        raise ValueError("verdict rationale does not re-derive")
+
+
 def _record_hash(record: dict) -> str:
     body = {k: v for k, v in record.items() if k != "hash"}
     return sha256_hex(canonical(body))
@@ -183,10 +384,15 @@ def _validate_record(record, seq: int, prev_hash: str) -> None:
     """Strict shape + binding validation for one loaded record.
 
     Recomputes the record hash, the claim hash (from the stored
-    claim), and the verdict hash (from the stored verdict), so a
-    hand-edited entry fails load instead of verifying. A fully
-    consistent fabrication still loads: that is the disclosed H4 /
-    anchor boundary, same as the receipt ledger."""
+    claim), and the verdict hash (from the stored verdict), binds the
+    deterministic claim fields the live path produces, and
+    re-derives the verdict from the claim/evidence shape, so a
+    hand-edited or internally inconsistent entry (ACCEPTED with no
+    evidence, outcome/check mismatch) fails load instead of
+    verifying. Record-kind semantics against prior facts are
+    replayed in SemanticMemory._replay. A fully consistent
+    fabrication with well-formed evidence still loads: that is the
+    disclosed H4 / anchor boundary, same as the receipt ledger."""
     if not isinstance(record, dict) or set(record) != _RECORD_KEYS:
         raise ValueError(
             f"memory record must have exactly {sorted(_RECORD_KEYS)}")
@@ -217,6 +423,13 @@ def _validate_record(record, seq: int, prev_hash: str) -> None:
     receipt = record["receipt"]
     if not all(isinstance(x, dict) for x in (claim, verdict, receipt)):
         raise ValueError("memory claim/verdict/receipt must be objects")
+    _validate_claim_shape(claim)
+    if set(verdict) != _VERDICT_KEYS:
+        raise ValueError(
+            f"verdict must have exactly {sorted(_VERDICT_KEYS)}")
+    if set(receipt) != _RECEIPT_KEYS:
+        raise ValueError(
+            f"receipt must have exactly {sorted(_RECEIPT_KEYS)}")
     # Claim hash recomputes from the stored claim (created_at excluded,
     # exactly like Claim.claim_hash).
     body = {k: v for k, v in claim.items() if k != "created_at"}
@@ -224,14 +437,34 @@ def _validate_record(record, seq: int, prev_hash: str) -> None:
         raise ValueError(
             "memory verdict claim_hash does not recompute from claim")
     if claim.get("claim_type") != CLAIM_TYPE \
-            or claim.get("id") != record["id"]:
+            or claim.get("id") != record["id"] \
+            or claim.get("required_evidence") != []:
         raise ValueError("memory claim does not name this record")
-    meta = (claim.get("action") or {}).get("metadata") or {}
-    if (meta.get("subject"), meta.get("predicate"),
+    meta = claim["action"]["metadata"]
+    if set(meta) != _METADATA_KEYS or (
+            meta.get("subject"), meta.get("predicate"),
             canonical(meta.get("value")), meta.get("source")) != (
             record["subject"], record["predicate"],
-            canonical(record["value"]), record["source"]):
+            canonical(record["value"]), record["source"]) \
+            or not (meta.get("supersedes") is None
+                    or isinstance(meta.get("supersedes"), str)):
         raise ValueError("memory claim does not commit to this fact")
+    # Deterministic bindings the live path always produces.
+    if claim["action"]["id"] != f"act-{seq:06d}" \
+            or claim["action"]["actor"] != record["source"] \
+            or claim["action"]["kind"] != "assert_fact" \
+            or claim["action"]["description"] != (
+                f"{record['subject']} {record['predicate']} = "
+                f"{record['value']!r}") \
+            or claim.get("statement") != (
+                f"{record['subject']} {record['predicate']} is "
+                f"{record['value']!r} "
+                f"(asserted by {record['source']})") \
+            or claim["created_at"] != record["asserted_at"] \
+            or verdict.get("decided_at") != record["asserted_at"] \
+            or receipt.get("recorded_at") != record["asserted_at"]:
+        raise ValueError(
+            "memory claim actor/time/text do not re-derive")
     vbody = {k: v for k, v in verdict.items() if k != "decided_at"}
     if sha256_hex(canonical(vbody)) != receipt.get("verdict_hash"):
         raise ValueError(
@@ -240,6 +473,7 @@ def _validate_record(record, seq: int, prev_hash: str) -> None:
     if outcome not in {o.value for o in Outcome} \
             or receipt.get("outcome") != outcome \
             or receipt.get("claim_id") != record["id"] \
+            or verdict.get("claim_id") != record["id"] \
             or type(receipt.get("seq")) is not int \
             or receipt.get("seq") != seq:
         raise ValueError("memory receipt does not name this verdict")
@@ -252,20 +486,6 @@ def _validate_record(record, seq: int, prev_hash: str) -> None:
               "prev_hash", "recorded_at")}
     if sha256_hex(canonical(rbody)) != receipt["hash"]:
         raise ValueError("memory receipt hash does not recompute")
-    checks = verdict.get("checks")
-    if not isinstance(checks, list) or not checks or not all(
-            isinstance(c, dict)
-            and c.get("status") in ("pass", "fail", "missing")
-            for c in checks):
-        raise ValueError("memory verdict checks are malformed")
-    statuses = [c["status"] for c in checks]
-    if outcome == "ACCEPTED" and any(s != "pass" for s in statuses):
-        raise ValueError("ACCEPTED memory verdict with non-pass checks")
-    if outcome == "REJECTED" and "fail" not in statuses:
-        raise ValueError("REJECTED memory verdict without a fail check")
-    if outcome == "NEEDS_EVIDENCE" and (
-            "missing" not in statuses or "fail" in statuses):
-        raise ValueError("NEEDS_EVIDENCE memory verdict is inconsistent")
     expected_kind = {"ACCEPTED": None, "REJECTED": "reject",
                      "NEEDS_EVIDENCE": "assert_unverified"}[outcome]
     if expected_kind is not None and record["kind"] != expected_kind:
@@ -273,24 +493,12 @@ def _validate_record(record, seq: int, prev_hash: str) -> None:
     if outcome == "ACCEPTED" and record["kind"] not in (
             "assert", "corroborate", "supersede"):
         raise ValueError("ACCEPTED memory record has a non-fact kind")
-    evidence = claim.get("evidence")
-    if not isinstance(evidence, list):
-        raise ValueError("memory claim evidence must be a list")
-    for ref in evidence:
-        if not isinstance(ref, dict) or not all(
-                isinstance(ref.get(f), str)
-                for f in ("id", "kind", "source", "sha256",
-                          "captured_at")) \
-                or type(ref.get("size_bytes")) is not int \
-                or ref["size_bytes"] < 0 \
-                or not isinstance(ref.get("metadata"), dict):
-            raise ValueError("memory evidence ref is malformed")
-        if outcome == "ACCEPTED" and (
-                ref["kind"] not in RECOGNISED_EVIDENCE_KINDS
-                or not _HASH_RE.match(ref["sha256"])):
-            raise ValueError(
-                "ACCEPTED memory fact carries unrecognised evidence")
-
+    if any(ref["kind"] == "plan_report" for ref in claim["evidence"]):
+        raise ValueError(
+            "plan_report is planner-internal completion evidence, "
+            "never fact evidence")
+    # The verdict itself is re-derived, never trusted (M9).
+    _rederive_verdict(claim, verdict)
 
 class SemanticMemory:
     """Append-only, gate-judged fact store.
@@ -332,8 +540,6 @@ class SemanticMemory:
         if len(raw) > MAX_STORE_BYTES:
             raise ValueError("memory store exceeds size cap")
         records: list[dict] = []
-        prev = GENESIS
-        receipt_prev = GENESIS
         for line in raw.splitlines():
             if not line.strip():
                 continue
@@ -344,14 +550,12 @@ class SemanticMemory:
             except (ValueError, UnicodeDecodeError) as exc:
                 raise ValueError(f"malformed memory record: {exc}") \
                     from exc
-            _validate_record(record, len(records) + 1, prev)
-            if record["receipt"]["prev_hash"] != receipt_prev:
-                raise ValueError("memory receipt chain linkage broken")
-            prev = record["hash"]
-            receipt_prev = record["receipt"]["hash"]
             records.append(record)
             if len(records) > MAX_ENTRIES:
                 raise ValueError("memory store exceeds entry count cap")
+        # Full semantic replay: shape, hashes, chains, verdict
+        # re-derivation, and record-kind semantics.
+        self._replay(records)
         self._records = records
         self.ledger.receipts = [
             Receipt(seq=r["receipt"]["seq"],
@@ -404,41 +608,147 @@ class SemanticMemory:
             return False
         if expected_head is not None and head != expected_head:
             return False
-        prev = GENESIS
-        receipt_prev = GENESIS
         try:
-            for i, record in enumerate(self._records, start=1):
-                _validate_record(record, i, prev)
-                if record["receipt"]["prev_hash"] != receipt_prev:
-                    return False
-                prev = record["hash"]
-                receipt_prev = record["receipt"]["hash"]
+            self._replay(self._records)
         except (ValueError, TypeError, KeyError):
             return False
         return self.ledger.verify_chain()
 
     # -- derived state -----------------------------------------------
-    def _facts(self) -> dict[str, dict]:
-        """fact_id -> derived state, replayed from the record chain."""
+    @staticmethod
+    def _replay(records: list[dict]) -> dict[str, dict]:
+        """Validate records and derive fact state by replaying them.
+
+        Single state-derivation path for load, verify_chain, live
+        append, and query. Beyond shape/hash/verdict re-derivation
+        (_validate_record), each record's kind semantics are checked
+        against the facts derived from prior records, exactly as the
+        live assert_fact classification derives them: ghost targets,
+        mismatched corroborate/supersede, and wrong fact_id
+        derivation fail instead of counting."""
         facts: dict[str, dict] = {}
-        for record in self._records:
+        prev = GENESIS
+        receipt_prev = GENESIS
+
+        def active_match(record: dict, exclude: str | None = None):
+            """The active fact assert_fact would corroborate, if any:
+            same subject+predicate and canonically equal value."""
+            for fact_id, state in facts.items():
+                r = state["record"]
+                if fact_id != exclude \
+                        and state["superseded_by"] is None \
+                        and (r["subject"], r["predicate"]) == (
+                            record["subject"], record["predicate"]) \
+                        and canonical(r["value"]) == canonical(
+                            record["value"]):
+                    return fact_id
+            return None
+
+        def check_supersede_target(record: dict, target_id) -> dict:
+            state = facts.get(target_id) if isinstance(
+                target_id, str) else None
+            if state is None:
+                raise ValueError(
+                    f"supersede names unknown fact: {target_id!r}")
+            if state["superseded_by"] is not None:
+                raise ValueError(
+                    f"fact {target_id} is already superseded")
+            target = state["record"]
+            if (target["subject"], target["predicate"]) != (
+                    record["subject"], record["predicate"]):
+                raise ValueError(
+                    "supersede subject/predicate do not match the "
+                    "target fact")
+            if canonical(target["value"]) == canonical(record["value"]):
+                raise ValueError(
+                    "superseding with the same value is corroboration, "
+                    "not supersession")
+            return state
+
+        for i, record in enumerate(records, start=1):
+            _validate_record(record, i, prev)
+            if record["receipt"]["prev_hash"] != receipt_prev:
+                raise ValueError("memory receipt chain linkage broken")
+            prev = record["hash"]
+            receipt_prev = record["receipt"]["hash"]
             kind = record["kind"]
-            if kind in ("assert", "supersede") \
-                    and record["fact_id"] == record["id"]:
+            meta_supersedes = record["claim"]["action"]["metadata"][
+                "supersedes"]
+            if kind in ("reject", "assert_unverified"):
+                # No fact effect; the attempted supersede (if any) is
+                # still bound to a real, matching target, as the live
+                # path validates it before the gate.
+                if record["fact_id"] is not None \
+                        or record["supersedes"] is not None \
+                        or record["reason"] is not None:
+                    raise ValueError(
+                        f"{kind} record carries fact/supersede effect")
+                if meta_supersedes is not None:
+                    check_supersede_target(record, meta_supersedes)
+                continue
+            # ACCEPTED kinds from here (enforced in _validate_record,
+            # including the recognised-evidence bar).
+            if kind == "assert":
+                if meta_supersedes is not None \
+                        or record["supersedes"] is not None \
+                        or record["reason"] is not None:
+                    raise ValueError("assert record carries supersede")
+                if record["fact_id"] != record["id"]:
+                    raise ValueError(
+                        "assert fact_id does not re-derive (must be "
+                        "the record's own id)")
+                if active_match(record) is not None:
+                    raise ValueError(
+                        "assert duplicates an active fact with the "
+                        "same subject/predicate/value; the live "
+                        "classification is corroborate")
                 facts[record["id"]] = {
                     "record": record, "superseded_by": None,
                     "corroborators": []}
-            if kind == "corroborate" or (
-                    kind == "supersede"
-                    and record["fact_id"] != record["id"]):
-                target = facts.get(record["fact_id"])
-                if target is not None:
-                    target["corroborators"].append(record)
-            if record["supersedes"]:
-                target = facts.get(record["supersedes"])
-                if target is not None and target["superseded_by"] is None:
-                    target["superseded_by"] = record["id"]
+            elif kind == "corroborate":
+                if meta_supersedes is not None \
+                        or record["supersedes"] is not None \
+                        or record["reason"] is not None:
+                    raise ValueError(
+                        "corroborate record carries supersede")
+                target_id = active_match(record)
+                if target_id is None:
+                    raise ValueError(
+                        "corroborate names no active fact with "
+                        "matching subject/predicate/value (ghost or "
+                        "mismatched target)")
+                if record["fact_id"] != target_id:
+                    raise ValueError(
+                        "corroborate fact_id does not re-derive")
+                facts[target_id]["corroborators"].append(record)
+            else:  # supersede
+                if record["supersedes"] is None \
+                        or meta_supersedes != record["supersedes"]:
+                    raise ValueError(
+                        "supersede record does not name its target")
+                _check_text("reason", record["reason"])
+                target_state = check_supersede_target(
+                    record, record["supersedes"])
+                other_id = active_match(
+                    record, exclude=record["supersedes"])
+                expected_fact_id = other_id or record["id"]
+                if record["fact_id"] != expected_fact_id:
+                    raise ValueError(
+                        "supersede fact_id does not re-derive")
+                if other_id is not None:
+                    # Corroborate-while-superseding: no duplicate
+                    # fact, the record corroborates the other fact.
+                    facts[other_id]["corroborators"].append(record)
+                else:
+                    facts[record["id"]] = {
+                        "record": record, "superseded_by": None,
+                        "corroborators": []}
+                target_state["superseded_by"] = record["id"]
         return facts
+
+    def _facts(self) -> dict[str, dict]:
+        """fact_id -> derived state, replayed from the record chain."""
+        return self._replay(self._records)
 
     def _statuses(self, facts: dict[str, dict]) -> dict[str, str]:
         active: dict[tuple, set] = {}
@@ -467,10 +777,14 @@ class SemanticMemory:
             return 0.0
         kinds = {e["kind"] for e in record["claim"]["evidence"]}
         base = {0: 0.0, 1: 0.50, 2: 0.65}.get(len(kinds), 0.75)
-        sources = {record["source"]} | {c["source"]
-                                        for c in corroborators}
+        # Distinctness is normalised (strip + casefold): source
+        # string variants of one producer count once.
+        sources = {_normalise_source(record["source"])} | {
+            _normalise_source(c["source"]) for c in corroborators}
         confidence = min(0.95, base + 0.10 * (len(sources) - 1))
-        if status == "contested":
+        if status in ("contested", "superseded"):
+            # Superseded caps like contested: a replaced value never
+            # reads as high-confidence (L14).
             confidence = min(confidence, 0.40)
         return round(confidence, 4)
 
@@ -479,9 +793,16 @@ class SemanticMemory:
         state = facts[fact_id]
         r = state["record"]
         status = statuses[fact_id]
-        sources = tuple(sorted(
-            {c["source"] for c in state["corroborators"]}
-            - {r["source"]}))
+        # One entry per normalised-distinct corroborator (first-seen
+        # spelling), excluding variants of the original source.
+        seen = {_normalise_source(r["source"])}
+        distinct = []
+        for c in state["corroborators"]:
+            key = _normalise_source(c["source"])
+            if key not in seen:
+                seen.add(key)
+                distinct.append(c["source"])
+        sources = tuple(sorted(distinct))
         return MemoryFact(
             id=fact_id, subject=r["subject"], predicate=r["predicate"],
             value=r["value"], status=status, source=r["source"],
@@ -537,6 +858,10 @@ class SemanticMemory:
         evidence = list(evidence) if evidence is not None else []
         if not all(isinstance(e, EvidenceRef) for e in evidence):
             raise ValueError("evidence must be EvidenceRef objects")
+        if any(e.kind == "plan_report" for e in evidence):
+            raise ValueError(
+                "plan_report is planner-internal completion evidence, "
+                "never fact evidence")
         if evidence_data is not None and (
                 not isinstance(evidence_data, dict) or not all(
                     isinstance(k, str)
@@ -639,6 +964,14 @@ class SemanticMemory:
         if len(canonical(record).encode("utf-8")) > MAX_ENTRY_BYTES:
             self.ledger.receipts.pop()
             raise ValueError("memory record exceeds entry size cap")
+        # Single replay path: a live append must pass the same
+        # semantic re-derivation as a loaded store, before it is
+        # persisted, so live state can never diverge from replay.
+        try:
+            self._replay(self._records + [record])
+        except BaseException:
+            self.ledger.receipts.pop()
+            raise
         self._records.append(record)
         try:
             self._save()

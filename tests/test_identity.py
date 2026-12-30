@@ -14,12 +14,15 @@ from evidence_runtime.cycle import (apply_and_record_cycle,
                                     load_cycle_artifact,
                                     verify_cycle_artifact)
 from evidence_runtime.identity import (
-    CTX_APPROVAL, CTX_VERDICT, IdentityRegistry, KeyPair,
-    ed25519_public_key, ed25519_sign, ed25519_verify, fingerprint,
-    make_skill_approval, make_signed_payload, sign_verdict_identity)
+    CTX_APPROVAL, CTX_GRANT, CTX_REGISTER, CTX_VERDICT,
+    IdentityRegistry,
+    KeyPair, ed25519_public_key, ed25519_sign, ed25519_verify,
+    fingerprint, make_skill_approval, make_signed_payload,
+    sign_verdict_identity)
 from evidence_runtime.ledger import ReceiptLedger
 from evidence_runtime.schema import (Action, Check, Claim, EvidenceRef,
-                                     Outcome, Verdict, sha256_hex)
+                                     Outcome, Verdict, canonical,
+                                     sha256_hex)
 from evidence_runtime.gate import evaluate
 
 NOW = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
@@ -102,21 +105,31 @@ def test_private_key_file_permissions_and_symlink(tmp_path):
 
 # --- registry fixtures ----------------------------------------------
 
+_KEYS = {}
+
+
 @pytest.fixture()
 def reg():
     registry = IdentityRegistry()
     human, agent = KeyPair.generate(), KeyPair.generate()
+    # Genesis is the trust anchor; everyone else starts
+    # unprivileged and receives authority only via admin grants.
     registry.register("zyel", human, role="human",
                       scopes=["skill_apply", "verdict_sign",
                               "identity_admin"],
-                      timestamp=ts())
+                      timestamp=ts(), genesis=True)
     registry.register("agent-1", agent, role="agent",
                       scopes=["verdict_sign"], timestamp=ts())
+    registry.grant("zyel", human, "agent-1", ["verdict_sign"],
+                   role="agent", timestamp=ts())
+    _KEYS[human.fingerprint] = human
+    _KEYS[agent.fingerprint] = agent
     return registry, human, agent
 
 
 def approval(keypair, identity_id, pid="IMP-1", digest="a" * 64,
              **kw):
+    _KEYS[keypair.fingerprint] = keypair
     kw.setdefault("timestamp", ts(seconds=10))
     return make_skill_approval(keypair, identity_id, pid, digest, **kw)
 
@@ -125,6 +138,8 @@ def verify(reg, signed, **kw):
     kw.setdefault("expected_context", CTX_APPROVAL)
     kw.setdefault("scope", "skill_apply")
     kw.setdefault("now", ts(seconds=10))
+    if kw.get("consume_nonce") and "nonce_signer_keypair" not in kw:
+        kw["nonce_signer_keypair"] = _KEYS[signed["fingerprint"]]
     return reg.verify_signed_payload(signed, **kw)
 
 
@@ -191,7 +206,7 @@ def test_expired_identity_cannot_approve():
     kp = KeyPair.generate()
     registry.register("temp", kp, role="human",
                       scopes=["skill_apply"], expires_at=ts(hours=1),
-                      timestamp=ts())
+                      timestamp=ts(), genesis=True)
     signed = approval(kp, "temp", timestamp=ts(hours=2))
     with pytest.raises(ValueError, match="expired"):
         registry.verify_signed_payload(
@@ -232,7 +247,8 @@ def test_revocation_self_and_recovery(reg):
     registry2 = IdentityRegistry()
     victim, attacker = KeyPair.generate(), KeyPair.generate()
     registry2.register("victim", victim, role="human",
-                       scopes=["skill_apply"], timestamp=ts())
+                       scopes=["skill_apply"], timestamp=ts(),
+                       genesis=True)
     registry2.register("attacker", attacker, role="agent",
                        scopes=[], timestamp=ts())
     with pytest.raises(ValueError, match="recovery"):
@@ -242,7 +258,7 @@ def test_revocation_self_and_recovery(reg):
     registry3 = IdentityRegistry()
     main_key, recovery = KeyPair.generate(), KeyPair.generate()
     registry3.register("recovery", recovery, role="human",
-                       scopes=[], timestamp=ts())
+                       scopes=[], timestamp=ts(), genesis=True)
     registry3.register("main", main_key, role="human",
                        scopes=["skill_apply"], recovery_id="recovery",
                        timestamp=ts())
@@ -346,7 +362,8 @@ def test_persistence_roundtrip_and_tamper(tmp_path):
     registry = IdentityRegistry(path)
     human = KeyPair.generate()
     registry.register("zyel", human, role="human",
-                      scopes=["skill_apply"], timestamp=ts())
+                      scopes=["skill_apply"], timestamp=ts(),
+                      genesis=True)
     anchor = registry.anchor()
     reloaded = IdentityRegistry(path)
     assert reloaded.verify_chain(anchor=anchor)
@@ -436,7 +453,7 @@ def test_identity_signed_verdict_in_ledger(reg):
     verdict.signature = ""
     ledger = ReceiptLedger(identity_registry=registry,
                            require_identity_signature=True)
-    receipt = ledger.append(verdict)
+    receipt = ledger.append(verdict, signer_keypair=agent)
     assert receipt.claim_id == "CLM-ID-1"
     # Replay of the same signed verdict: nonce consumed.
     with pytest.raises(ValueError):
@@ -453,7 +470,7 @@ def test_ledger_refuses_forged_identity_signature(reg):
         verdict.identity_signature, signature="00" * 64)
     ledger = ReceiptLedger(identity_registry=registry)
     with pytest.raises(ValueError):
-        ledger.append(verdict)
+        ledger.append(verdict, signer_keypair=agent)
     # Identity signature present but no registry: refused, no
     # silent HMAC fallback.
     verdict2 = _verdict()
@@ -480,7 +497,8 @@ def test_signed_approval_applies_and_artifact_verifies(tmp_path):
     identities = IdentityRegistry(tmp_path / "identities.jsonl")
     human, agent = KeyPair.generate(), KeyPair.generate()
     identities.register("zyel", human, role="human",
-                        scopes=["skill_apply"], timestamp=ts())
+                        scopes=["skill_apply"], timestamp=ts(),
+                        genesis=True)
     identities.register("agent-1", agent, role="agent", scopes=[],
                         timestamp=ts())
     identities.delegate(
@@ -502,7 +520,8 @@ def test_signed_approval_applies_and_artifact_verifies(tmp_path):
         timestamp=datetime.now(timezone.utc).isoformat())
     _receipt, path = apply_and_record_cycle(
         registry, proposal, verdict, ReceiptLedger(),
-        signed_approval=signed, identity_registry=identities)
+        signed_approval=signed, identity_registry=identities,
+        approver_keypair=agent)
     artifact = load_cycle_artifact(path)
     assert artifact["approval"]["approver_fingerprint"] == \
         agent.fingerprint
@@ -527,7 +546,8 @@ def test_signed_approval_for_other_patch_refused(tmp_path):
     identities = IdentityRegistry()
     human = KeyPair.generate()
     identities.register("zyel", human, role="human",
-                        scopes=["skill_apply"], timestamp=ts())
+                        scopes=["skill_apply"], timestamp=ts(),
+                        genesis=True)
     proposal = SkillPatchProposal(
         id="IMP-ID-002", skill_name=entry.name,
         base_version=entry.version, base_sha256=entry.sha256,
@@ -543,5 +563,389 @@ def test_signed_approval_for_other_patch_refused(tmp_path):
     with pytest.raises(ValueError):
         apply_and_record_cycle(
             registry, proposal, verdict, ReceiptLedger(),
-            signed_approval=signed, identity_registry=identities)
+            signed_approval=signed, identity_registry=identities,
+            approver_keypair=human)
     assert registry.get(entry.name).version == "0.1.0"  # not applied
+
+
+# --- audit 9f1d3d7 regressions: H1/M1/M2/M3/M5/L1/L2 --------------
+
+ALL_SCOPES = ["skill_apply", "plan_claim", "fact_assert",
+              "verdict_sign", "identity_admin", "checkpoint_sign"]
+
+
+def genesis_registry(path=None):
+    registry = IdentityRegistry(path)
+    human = KeyPair.generate()
+    registry.register("zyel", human, role="human", scopes=[],
+                      timestamp=ts(), genesis=True)
+    return registry, human
+
+
+def append_event(path, kind, data, signer_id, signer_fp, signature,
+                 timestamp, nonce="forged-nonce"):
+    lines = [json.loads(line) for line in
+             path.read_text().splitlines() if line.strip()]
+    seq = len(lines) + 1
+    event = {"seq": seq, "id": f"evt-{seq:06d}", "kind": kind,
+             "recorded_at": timestamp, "data": data,
+             "signer_id": signer_id,
+             "signer_fingerprint": signer_fp,
+             "signature": signature, "nonce": nonce,
+             "signed_at": timestamp,
+             "prev_hash": lines[-1]["hash"] if lines else "0" * 64}
+    event["hash"] = sha256_hex(canonical(event))
+    with path.open("a") as fh:
+        fh.write(json.dumps(event, sort_keys=True) + "\n")
+    return event
+
+
+def test_h1_self_registered_scopes_grant_no_authority(reg):
+    registry, human, _agent = reg
+    attacker = KeyPair.generate()
+    identity = registry.register(
+        "attacker", attacker, role="agent", scopes=ALL_SCOPES,
+        timestamp=ts())
+    assert identity.role == "unprivileged"
+    assert identity.scopes == ()
+    assert identity.asserted_role == "agent"
+    assert set(identity.requested_scopes) == set(ALL_SCOPES)
+    # No approval, no verdict, no self-grant.
+    with pytest.raises(ValueError, match="no 'skill_apply' authority"):
+        verify(registry, approval(attacker, "attacker"))
+    verdict = _verdict()
+    sign_verdict_identity(
+        verdict, attacker, "attacker",
+        timestamp=datetime.now(timezone.utc).isoformat())
+    verdict.signature = ""
+    with pytest.raises(ValueError, match="no 'verdict_sign' authority"):
+        ReceiptLedger(identity_registry=registry).append(
+            verdict, signer_keypair=attacker)
+    with pytest.raises(ValueError, match="identity_admin"):
+        registry.grant("attacker", attacker, "attacker", ALL_SCOPES,
+                       role="human", timestamp=ts())
+    # Admin grant works, and revoke_grant takes it back.
+    registry.grant("zyel", human, "attacker", ["verdict_sign"],
+                   role="agent", timestamp=ts())
+    assert registry.get("attacker").scopes == ("verdict_sign",)
+    registry.revoke_grant("zyel", human, "attacker",
+                          ["verdict_sign"], reset_role=True,
+                          timestamp=ts())
+    assert registry.get("attacker").scopes == ()
+    assert registry.get("attacker").role == "unprivileged"
+    # Last identity_admin cannot be revoked.
+    with pytest.raises(ValueError, match="last identity_admin"):
+        registry.revoke_grant("zyel", human, "zyel",
+                              ["identity_admin"], timestamp=ts())
+
+
+def test_h1_agent_role_skill_apply_needs_human_or_delegation(reg):
+    registry, human, agent = reg
+    # Granted the scope but role agent: still cannot approve alone.
+    registry.grant("zyel", human, "agent-1", ["skill_apply"],
+                   timestamp=ts())
+    with pytest.raises(ValueError, match="skill_apply"):
+        verify(registry, approval(agent, "agent-1"))
+    # Explicit delegation from the human root authorizes -- but
+    # direct scope is preferred by _authorize, so revoke it first.
+    registry.revoke_grant("zyel", human, "agent-1", ["skill_apply"],
+                          timestamp=ts())
+    registry.delegate("del-human", "zyel", human, "agent-1",
+                      ["skill_apply"], expires_at=ts(hours=1),
+                      timestamp=ts())
+    result = verify(registry, approval(agent, "agent-1"),
+                    consume_nonce=True)
+    assert result["root_id"] == "zyel"
+
+
+def test_h1_genesis_only_first_and_casefold_unique(reg):
+    registry, _human, _agent = reg
+    with pytest.raises(ValueError, match="genesis"):
+        registry.register("late", KeyPair.generate(), role="human",
+                          scopes=[], timestamp=ts(), genesis=True)
+    with pytest.raises(ValueError, match="case-variant"):
+        registry.register("ZYEL", KeyPair.generate(), role="agent",
+                          scopes=ALL_SCOPES, timestamp=ts())
+    genesis = registry.get("zyel")
+    assert genesis.genesis and genesis.role == "human"
+    assert set(genesis.scopes) == set(ALL_SCOPES)
+
+
+def test_h1_appended_register_event_grants_nothing(tmp_path):
+    path = tmp_path / "identities.jsonl"
+    registry, _human = genesis_registry(path)
+    mallory = KeyPair.generate()
+    data = {"identity_id": "mallory",
+            "public_key": mallory.public_key.hex(), "role": "human",
+            "scopes": sorted(ALL_SCOPES), "expires_at": None,
+            "recovery_id": None, "genesis": False}
+    signed = make_signed_payload(mallory, "mallory", CTX_REGISTER,
+                                 data, timestamp=ts(seconds=30))
+    append_event(path, "register", data, "mallory",
+                 mallory.fingerprint, signed["signature"],
+                 ts(seconds=30), nonce=signed["nonce"])
+    reloaded = IdentityRegistry(path)
+    assert reloaded.get("mallory").scopes == ()
+    assert reloaded.get("mallory").role == "unprivileged"
+    with pytest.raises(ValueError, match="authority"):
+        verify(reloaded, approval(mallory, "mallory",
+                                  timestamp=ts(seconds=40)),
+               now=ts(seconds=40))
+
+
+def test_h1_anchor_and_genesis_pinning(tmp_path):
+    path = tmp_path / "identities.jsonl"
+    registry, human = genesis_registry(path)
+    anchor = registry.anchor()
+    IdentityRegistry(path, expected_anchor=anchor,
+                     expected_genesis_fingerprint=human.fingerprint)
+    with pytest.raises(ValueError, match="genesis fingerprint"):
+        IdentityRegistry(
+            path, expected_genesis_fingerprint="a" * 64)
+    with pytest.raises(ValueError, match="anchor"):
+        IdentityRegistry(path, expected_anchor=(1, "b" * 64))
+    with pytest.raises(ValueError, match="anchor"):
+        ReceiptLedger(identity_registry=registry,
+                      expected_registry_anchor=(9, "b" * 64))
+    # Prefix anchor still matches after the registry grows.
+    registry.register("agent-1", KeyPair.generate(), role="agent",
+                      scopes=[], timestamp=ts())
+    registry.check_expected(expected_anchor=anchor)
+
+
+def test_m1_forged_nonce_use_fails_load(tmp_path):
+    path = tmp_path / "identities.jsonl"
+    registry, human = genesis_registry(path)
+    agent = KeyPair.generate()
+    registry.register("agent-1", agent, role="agent", scopes=[],
+                      timestamp=ts())
+    registry.delegate("del-1", "zyel", human, "agent-1",
+                      ["skill_apply"], expires_at=ts(hours=1),
+                      max_uses=1, timestamp=ts())
+    data = {"identity_id": "agent-1", "nonce": "burn",
+            "context": CTX_APPROVAL, "payload_hash": "a" * 64,
+            "delegation_id": "del-1", "scope": "skill_apply",
+            "signed_at": ts(seconds=10),
+            "signer_fingerprint": agent.fingerprint}
+    append_event(path, "nonce_use", data, "agent-1",
+                 agent.fingerprint, "00" * 64, ts(seconds=30))
+    with pytest.raises(ValueError, match="signature invalid"):
+        IdentityRegistry(path)
+
+
+def test_m1_consume_nonce_requires_approver_key(reg):
+    registry, human, _agent = reg
+    signed = approval(human, "zyel")
+    with pytest.raises(ValueError, match="nonce_signer_keypair"):
+        registry.verify_signed_payload(
+            signed, expected_context=CTX_APPROVAL,
+            scope="skill_apply", now=ts(seconds=10),
+            consume_nonce=True)
+    with pytest.raises(ValueError, match="nonce_signer_keypair"):
+        registry.verify_signed_payload(
+            signed, expected_context=CTX_APPROVAL,
+            scope="skill_apply", now=ts(seconds=10),
+            consume_nonce=True,
+            nonce_signer_keypair=KeyPair.generate())
+
+
+def make_chain():
+    registry, human = genesis_registry()
+    agent1, agent2 = KeyPair.generate(), KeyPair.generate()
+    registry.register("agent-1", agent1, role="agent", scopes=[],
+                      timestamp=ts())
+    registry.register("agent-2", agent2, role="agent", scopes=[],
+                      timestamp=ts())
+    registry.delegate("del-1", "zyel", human, "agent-1",
+                      ["skill_apply"], expires_at=ts(hours=2),
+                      can_redelegate=True, timestamp=ts())
+    registry.delegate("del-2", "agent-1", agent1, "agent-2",
+                      ["skill_apply"], expires_at=ts(hours=2),
+                      timestamp=ts())
+    return registry, human, agent1, agent2
+
+
+def test_m2_chain_valid_and_child_expiry_capped():
+    registry, _human, agent1, agent2 = make_chain()
+    result = verify(registry, approval(agent2, "agent-2"),
+                    consume_nonce=True)
+    assert result["delegation_id"] == "del-2"
+    assert result["root_id"] == "zyel"
+    # Child expiry beyond parent expiry refused at creation.
+    registry2, human2 = genesis_registry()
+    a1, a2 = KeyPair.generate(), KeyPair.generate()
+    registry2.register("agent-1", a1, role="agent", scopes=[],
+                       timestamp=ts())
+    registry2.register("agent-2", a2, role="agent", scopes=[],
+                       timestamp=ts())
+    registry2.delegate("del-1", "zyel", human2, "agent-1",
+                       ["skill_apply"], expires_at=ts(hours=1),
+                       can_redelegate=True, timestamp=ts())
+    with pytest.raises(ValueError, match="exceeds parent"):
+        registry2.delegate("del-2", "agent-1", a1, "agent-2",
+                           ["skill_apply"], expires_at=ts(hours=2),
+                           timestamp=ts())
+
+
+def test_m2_chain_expiry_parent_and_root_revocation():
+    # Use after parent (and child) expiry.
+    registry, _h, _a1, agent2 = make_chain()
+    late = approval(agent2, "agent-2", timestamp=ts(hours=3))
+    with pytest.raises(ValueError, match="authority"):
+        verify(registry, late, now=ts(hours=3), window_seconds=60)
+    # Revoking the parent delegation kills the child.
+    registry, human, _a1, agent2 = make_chain()
+    registry.revoke_delegation("del-1", human,
+                               timestamp=ts(seconds=5))
+    with pytest.raises(ValueError, match="authority"):
+        verify(registry, approval(agent2, "agent-2"))
+    # Revoking the root human kills the grandchild.
+    registry, human, _a1, agent2 = make_chain()
+    registry.revoke("zyel", human, timestamp=ts(seconds=5))
+    with pytest.raises(ValueError, match="authority"):
+        verify(registry, approval(agent2, "agent-2"))
+
+
+def test_m3_retroactive_future_and_backdated_refused():
+    registry, human = genesis_registry()
+    agent = KeyPair.generate()
+    registry.register("agent-1", agent, role="agent", scopes=[],
+                      timestamp=ts())
+    signed = approval(agent, "agent-1", timestamp=ts(seconds=10))
+    registry.delegate("del-late", "zyel", human, "agent-1",
+                      ["skill_apply"], expires_at=ts(hours=2),
+                      timestamp=ts(seconds=60))
+    # Delegation created after signing does not authorize it.
+    with pytest.raises(ValueError, match="authority"):
+        registry.verify_signed_payload(
+            signed, expected_context=CTX_APPROVAL,
+            scope="skill_apply", historical=True)
+    # Future-dated delegation does not authorize use now.
+    registry2, human2 = genesis_registry()
+    agent2 = KeyPair.generate()
+    registry2.register("agent-1", agent2, role="agent", scopes=[],
+                       timestamp=ts())
+    registry2.delegate("del-future", "zyel", human2, "agent-1",
+                       ["skill_apply"], expires_at=ts(hours=3),
+                       timestamp=ts(hours=1))
+    with pytest.raises(ValueError, match="authority"):
+        verify(registry2, approval(agent2, "agent-1"))
+    # Backdated event appended after later events fails monotonicity.
+    with pytest.raises(ValueError, match="monotonic"):
+        registry2.register("late", KeyPair.generate(), role="agent",
+                           scopes=[], timestamp=ts())
+    # Grant after signing does not retroactively authorize.
+    registry3, human3 = genesis_registry()
+    agent3 = KeyPair.generate()
+    registry3.register("agent-1", agent3, role="agent", scopes=[],
+                       timestamp=ts())
+    verdict_signed = make_signed_payload(
+        agent3, "agent-1", CTX_VERDICT, {"x": 1},
+        timestamp=ts(seconds=10))
+    registry3.grant("zyel", human3, "agent-1", ["verdict_sign"],
+                    role="agent", timestamp=ts(seconds=60))
+    with pytest.raises(ValueError, match="authority"):
+        registry3.verify_signed_payload(
+            verdict_signed, expected_context=CTX_VERDICT,
+            scope="verdict_sign", historical=True)
+
+
+def test_m5_ledger_identity_default_and_legacy_labelling(reg):
+    registry, _human, agent = reg
+    # Registry supplied => identity required by default.
+    ledger = ReceiptLedger(identity_registry=registry)
+    assert ledger.require_identity_signature is True
+    with pytest.raises(ValueError, match="identity-signed"):
+        ledger.append(_verdict())
+    # Explicit legacy opt-in is labelled legacy-hmac.
+    legacy = ReceiptLedger(identity_registry=registry,
+                           require_identity_signature=False)
+    legacy.append(_verdict())
+    assert legacy.receipt_provenance(1) == "legacy-hmac"
+    assert ReceiptLedger().append(_verdict()).seq == 1
+    # Identity path labelled identity; loaded receipts unverified.
+    verdict = _verdict()
+    sign_verdict_identity(
+        verdict, agent, "agent-1",
+        timestamp=datetime.now(timezone.utc).isoformat())
+    verdict.signature = ""
+    ledger.append(verdict, signer_keypair=agent)
+    assert ledger.receipt_provenance(1) == "identity"
+    restored = ReceiptLedger.from_jsonl(ledger.to_jsonl())
+    assert restored.provenance == ["unverified-loaded"]
+
+
+def test_l1_rotation_proof_of_possession(tmp_path):
+    path = tmp_path / "identities.jsonl"
+    registry, human = genesis_registry(path)
+    # Forged rotate to an unowned key (garbage PoP) fails load.
+    stranger = KeyPair.generate()
+    data = {"identity_id": "zyel",
+            "new_public_key": stranger.public_key.hex(),
+            "new_key_proof": {"nonce": "n",
+                              "timestamp": ts(seconds=30),
+                              "signature": "00" * 64}}
+    append_event(path, "rotate", data, "zyel", human.fingerprint,
+                 "00" * 64, ts(seconds=30))
+    with pytest.raises(ValueError):
+        IdentityRegistry(path)
+    # Small-order new key refused even before PoP checks matter.
+    path2 = tmp_path / "id2.jsonl"
+    registry2, human2 = genesis_registry(path2)
+    data2 = {"identity_id": "zyel",
+             "new_public_key": "01" + "00" * 31,
+             "new_key_proof": {"nonce": "n",
+                               "timestamp": ts(seconds=30),
+                               "signature": "00" * 64}}
+    append_event(path2, "rotate", data2, "zyel", human2.fingerprint,
+                 "00" * 64, ts(seconds=30))
+    with pytest.raises(ValueError, match="small-order|curve point"):
+        IdentityRegistry(path2)
+
+
+def test_l2_recovery_role_and_expiry_enforced():
+    # Unprivileged (asserted-human only) recovery cannot revoke.
+    registry, human = genesis_registry()
+    recovery, main_key = KeyPair.generate(), KeyPair.generate()
+    registry.register("recovery", recovery, role="human", scopes=[],
+                      timestamp=ts())
+    registry.register("main", main_key, role="human", scopes=[],
+                      recovery_id="recovery", timestamp=ts())
+    with pytest.raises(ValueError, match="recovery identity lacks"):
+        registry.revoke("main", recovery, signer_id="recovery",
+                        timestamp=ts(seconds=5))
+    registry.grant("zyel", human, "recovery", [], role="human",
+                   timestamp=ts(seconds=6))
+    registry.revoke("main", recovery, signer_id="recovery",
+                    timestamp=ts(seconds=7))
+    assert registry.get("main").status == "revoked"
+    # Expired recovery cannot revoke even with granted human role.
+    registry2, human2 = genesis_registry()
+    recovery2, main2 = KeyPair.generate(), KeyPair.generate()
+    registry2.register("recovery", recovery2, role="human",
+                       scopes=[], expires_at=ts(hours=1),
+                       timestamp=ts())
+    registry2.grant("zyel", human2, "recovery", [], role="human",
+                    timestamp=ts())
+    registry2.register("main", main2, role="human", scopes=[],
+                       recovery_id="recovery", timestamp=ts())
+    with pytest.raises(ValueError, match="recovery identity"):
+        registry2.revoke("main", recovery2, signer_id="recovery",
+                         timestamp=ts(hours=2))
+
+
+def test_h1_appended_self_grant_fails_load(tmp_path):
+    path = tmp_path / "identities.jsonl"
+    registry, _human = genesis_registry(path)
+    attacker = KeyPair.generate()
+    registry.register("attacker", attacker, role="agent", scopes=[],
+                      timestamp=ts())
+    data = {"identity_id": "attacker", "scopes": sorted(ALL_SCOPES),
+            "role": "human", "reason": "trust me"}
+    signed = make_signed_payload(attacker, "attacker", CTX_GRANT,
+                                 data, timestamp=ts(seconds=30))
+    append_event(path, "grant", data, "attacker",
+                 attacker.fingerprint, signed["signature"],
+                 ts(seconds=30), nonce=signed["nonce"])
+    with pytest.raises(ValueError, match="identity_admin"):
+        IdentityRegistry(path)

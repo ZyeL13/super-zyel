@@ -48,7 +48,22 @@ storage, strict JSON, atomic O_EXCL writes, symlinked store refused,
 and loading re-validates every event and replays the state machine,
 so a tampered or semantically impossible log (a step claimed before
 its dependencies, a completion report that does not match the
-replayed state) fails load instead of verifying.
+replayed state) fails load instead of verifying. Replay does not
+trust recorded verdicts: the gate check skeleton (required-evidence,
+evidence, integrity, and content checks) and the verdict outcome are
+re-derived from the recorded claim and evidence shape, so an
+ACCEPTED verdict with no evidence, a missing canonical evidence
+kind, an unrecognised kind, or a completion ACCEPTED over pending
+steps fails load even when every hash in the log was recomputed.
+Evidence bytes are not stored in the log, so content checks for
+ordinary kinds can only be checked for shape/plausibility on replay
+(the completion plan_report is the exception: its bytes are the
+recorded report, re-derived from replayed state and re-checked
+exactly). ``plan_report`` is planner-internal evidence: it is valid
+only for the completion filing the planner itself builds, never as
+step evidence, so a fabricated report blob cannot mint
+evidence-kind credit for a step claim. The actor string is recorded
+as asserted (attestation, not identity-bound; see honest limits).
 
 Honest limits, plainly: the planner proves step claims were judged
 against submitted evidence, not that the underlying work is good —
@@ -69,7 +84,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .gate import (RECOGNISED_EVIDENCE_KINDS, evaluate, strict_json)
+from .gate import (ANY_EVIDENCE_CLAIM_TYPES,
+                   CANONICAL_REQUIRED_EVIDENCE,
+                   RECOGNISED_EVIDENCE_KINDS, evaluate, strict_json)
 from .ledger import ReceiptLedger
 from .schema import (GENESIS, Action, Claim, EvidenceRef, Outcome,
                      Receipt, Verdict, canonical, now_iso, sha256_hex)
@@ -95,6 +112,20 @@ _PLAN_KEYS = {"id", "goal", "created_by", "created_at", "supersedes",
               "steps"}
 _STEP_KEYS = {"id", "description", "claim_type", "required_evidence",
               "depends_on", "actor"}
+_CLAIM_KEYS = {"id", "action", "claim_type", "statement",
+               "required_evidence", "evidence", "created_at"}
+_ACTION_KEYS = {"id", "actor", "kind", "description", "metadata"}
+_EVIDENCE_KEYS = {"id", "kind", "source", "sha256", "size_bytes",
+                  "captured_at", "metadata"}
+_VERDICT_KEYS = {"outcome", "claim_id", "claim_hash", "checks",
+                 "evidence_refs", "rationale", "decided_at"}
+_CHECK_KEYS = {"name", "status", "detail"}
+_RECEIPT_KEYS = {"seq", "claim_id", "outcome", "verdict_hash",
+                 "prev_hash", "recorded_at", "hash"}
+# Content checks that may legitimately be "missing" (uncertainty,
+# not failure): witness REVIEW and a plan_report with steps
+# outstanding. Every other kind's content check is pass/fail.
+_CONTENT_MISSING_KINDS = {"witness_report", "plan_report"}
 
 
 def _is_iso_ts(value) -> bool:
@@ -113,6 +144,167 @@ def _check_text(name: str, value, cap: int = MAX_FIELD_CHARS) -> str:
     if len(value) > cap:
         raise ValueError(f"{name} exceeds {cap} characters")
     return value
+
+
+def _validate_claim_shape(claim) -> None:
+    """Exact claim/action/evidence shape, mirroring gate.evaluate's
+    shape rules (strings, int size, dict metadata)."""
+    if not isinstance(claim, dict) or set(claim) != _CLAIM_KEYS:
+        raise ValueError(
+            f"claim must have exactly {sorted(_CLAIM_KEYS)}")
+    for name in ("id", "claim_type", "statement"):
+        if not isinstance(claim[name], str):
+            raise ValueError(f"claim.{name} must be a string")
+    if not _is_iso_ts(claim["created_at"]):
+        raise ValueError("claim.created_at must be an ISO timestamp")
+    action = claim["action"]
+    if not isinstance(action, dict) or set(action) != _ACTION_KEYS \
+            or not all(isinstance(action[f], str)
+                       for f in ("id", "actor", "kind", "description")) \
+            or not isinstance(action["metadata"], dict):
+        raise ValueError("claim.action is malformed")
+    if not isinstance(claim["required_evidence"], list) or not all(
+            isinstance(k, str) for k in claim["required_evidence"]):
+        raise ValueError("claim.required_evidence must be a list of str")
+    if not isinstance(claim["evidence"], list):
+        raise ValueError("claim.evidence must be a list")
+    for ref in claim["evidence"]:
+        if not isinstance(ref, dict) or set(ref) != _EVIDENCE_KEYS \
+                or not all(isinstance(ref[f], str)
+                           for f in ("id", "kind", "source", "sha256",
+                                     "captured_at")) \
+                or type(ref["size_bytes"]) is not int \
+                or ref["size_bytes"] < 0 \
+                or not isinstance(ref["metadata"], dict):
+            raise ValueError("evidence ref is malformed")
+
+
+def _rederive_verdict(claim: dict, verdict: dict) -> None:
+    """Re-derive the gate's check skeleton and outcome from the
+    recorded claim/evidence shape; the recorded verdict must match.
+
+    Mirrors gate.evaluate check generation: declared-kind checks,
+    canonical+declared evidence checks, the any-evidence bar, then
+    per-ref integrity (and content, only when integrity passed).
+    Evidence bytes are not in the log, so an integrity/content
+    status is constrained to what the recorded shape allows (e.g.
+    integrity cannot pass for an unrecognised kind, a malformed
+    hash, a duplicate id, or zero-size evidence), and the outcome
+    must equal the outcome those statuses derive. An ACCEPTED
+    verdict additionally requires non-empty recognised evidence
+    satisfying the canonical bar for the claim type."""
+    claim_type = claim["claim_type"]
+    if claim_type not in CANONICAL_REQUIRED_EVIDENCE:
+        raise ValueError(f"unknown claim type in log: {claim_type!r}")
+    evidence = claim["evidence"]
+    present = {ref["kind"] for ref in evidence}
+    required = list(CANONICAL_REQUIRED_EVIDENCE[claim_type])
+    skeleton: list[tuple[str, frozenset]] = []
+    for kind in claim["required_evidence"]:
+        if kind not in RECOGNISED_EVIDENCE_KINDS:
+            skeleton.append((f"required_evidence:{kind}",
+                             frozenset({"fail"})))
+        elif kind not in required:
+            required.append(kind)
+    for kind in required:
+        skeleton.append((f"evidence:{kind}", frozenset(
+            {"pass"} if kind in present else {"missing"})))
+    if claim_type in ANY_EVIDENCE_CLAIM_TYPES and not required:
+        skeleton.append(("evidence:any", frozenset(
+            {"pass"} if present & RECOGNISED_EVIDENCE_KINDS
+            else {"missing"})))
+    outcome = verdict.get("outcome")
+    if outcome == "ACCEPTED":
+        if not evidence:
+            raise ValueError(
+                "ACCEPTED verdict with no evidence: the canonical "
+                "bar requires recognised evidence")
+        for ref in evidence:
+            if ref["kind"] not in RECOGNISED_EVIDENCE_KINDS:
+                raise ValueError(
+                    "ACCEPTED verdict carries unrecognised evidence "
+                    f"kind {ref['kind']!r}")
+            if not _HASH_RE.match(ref["sha256"]) \
+                    or ref["size_bytes"] <= 0:
+                raise ValueError(
+                    "ACCEPTED verdict evidence has a malformed hash "
+                    "commitment or zero size")
+        missing = [k for k in required if k not in present]
+        if missing:
+            raise ValueError(
+                "ACCEPTED verdict missing canonical/required "
+                f"evidence kinds: {missing}")
+        if len({ref["id"] for ref in evidence}) != len(evidence):
+            raise ValueError(
+                "ACCEPTED verdict carries duplicate evidence ids")
+    checks = verdict.get("checks")
+    if not isinstance(checks, list) or not checks or not all(
+            isinstance(c, dict) and set(c) == _CHECK_KEYS
+            and isinstance(c["name"], str)
+            and isinstance(c["detail"], str)
+            and c["status"] in ("pass", "fail", "missing")
+            for c in checks):
+        raise ValueError("verdict checks are malformed")
+    idx = 0
+
+    def take(name: str, allowed: frozenset) -> str:
+        nonlocal idx
+        if idx >= len(checks) or checks[idx]["name"] != name \
+                or checks[idx]["status"] not in allowed:
+            raise ValueError(
+                f"verdict checks do not re-derive from the claim: "
+                f"expected {name} in {sorted(allowed)} at check "
+                f"{idx}, got "
+                f"{checks[idx] if idx < len(checks) else None!r}")
+        status = checks[idx]["status"]
+        idx += 1
+        return status
+
+    for name, allowed in skeleton:
+        take(name, allowed)
+    seen_ids: set[str] = set()
+    for ref in evidence:
+        if ref["id"] in seen_ids:
+            take(f"integrity:{ref['id']}", frozenset({"fail"}))
+            continue
+        seen_ids.add(ref["id"])
+        if ref["kind"] not in RECOGNISED_EVIDENCE_KINDS \
+                or not _HASH_RE.match(ref["sha256"]):
+            allowed = frozenset({"fail"})
+        elif ref["size_bytes"] == 0:
+            # Empty bytes fail, unsupplied bytes are missing; a
+            # zero-size ref can never have passed re-hash.
+            allowed = frozenset({"missing", "fail"})
+        else:
+            allowed = frozenset({"pass", "missing", "fail"})
+        status = take(f"integrity:{ref['id']}", allowed)
+        if status == "pass":
+            content_allowed = frozenset(
+                {"pass", "fail", "missing"}
+                if ref["kind"] in _CONTENT_MISSING_KINDS
+                else {"pass", "fail"})
+            take(f"content:{ref['kind']}", content_allowed)
+    if idx != len(checks):
+        raise ValueError(
+            "verdict carries checks the gate would not produce for "
+            "this claim")
+    statuses = [c["status"] for c in checks]
+    if "fail" in statuses:
+        derived, why = "REJECTED", "a deterministic check failed"
+    elif "missing" in statuses:
+        derived, why = ("NEEDS_EVIDENCE",
+                        "evidence is missing or unverifiable")
+    else:
+        derived, why = "ACCEPTED", "all deterministic checks pass"
+    if outcome != derived:
+        raise ValueError(
+            f"verdict outcome {outcome!r} does not re-derive from "
+            f"its checks and evidence shape ({derived!r})")
+    if verdict.get("evidence_refs") != [ref["id"] for ref in evidence]:
+        raise ValueError("verdict evidence_refs do not name the claim "
+                         "evidence")
+    if verdict.get("rationale") != f"{claim_type}: {why}":
+        raise ValueError("verdict rationale does not re-derive")
 
 
 @dataclass(frozen=True)
@@ -263,6 +455,10 @@ def _validate_step(raw) -> dict:
             raise ValueError(
                 f"unrecognised evidence kind required by step: "
                 f"{kind!r}")
+        if kind == "plan_report":
+            raise ValueError(
+                "plan_report is planner-internal completion evidence, "
+                "never step evidence")
     return step
 
 
@@ -483,6 +679,10 @@ class Planner:
                 plan = validate_plan(event["plan"])
                 if plan["id"] != event["plan_id"]:
                     raise ValueError("plan_created id mismatch")
+                if event["actor"] != plan["created_by"] \
+                        or event["recorded_at"] != plan["created_at"]:
+                    raise ValueError(
+                        "plan_created actor/time do not name the plan")
                 if plan["id"] in plans:
                     raise ValueError(f"duplicate plan id: {plan['id']}")
                 if plan["supersedes"] is not None \
@@ -538,29 +738,19 @@ class Planner:
             else:  # completion_filed
                 if event["step_id"] is not None:
                     raise ValueError("completion_filed names no step")
+                if state["completion_filed"]:
+                    # Live file_completion refuses outright once an
+                    # ACCEPTED completion is filed: no further
+                    # completion event of any outcome can exist.
+                    raise ValueError(
+                        "completion filed after ACCEPTED completion")
                 expected = self._completion_report(state)
                 if event["report"] != expected:
                     raise ValueError(
                         "completion report does not match replayed "
                         "plan state")
-                claim = event["claim"]
-                meta = (claim.get("action") or {}).get("metadata") or {}
-                if claim.get("claim_type") != COMPLETION_CLAIM_TYPE \
-                        or meta.get("plan_id") != event["plan_id"]:
-                    raise ValueError(
-                        "completion claim does not name this plan")
-                evidence = claim.get("evidence") or []
-                if len(evidence) != 1 \
-                        or evidence[0].get("kind") != "plan_report" \
-                        or evidence[0].get("sha256") != sha256_hex(
-                            canonical(expected)):
-                    raise ValueError(
-                        "completion evidence does not commit to the "
-                        "replayed report")
+                self._validate_completion_claim(event, state, expected)
                 if event["verdict"]["outcome"] == "ACCEPTED":
-                    if state["completion_filed"]:
-                        raise ValueError(
-                            "duplicate ACCEPTED completion filing")
                     state["completion_filed"] = True
         return plans
 
@@ -572,6 +762,13 @@ class Planner:
         if not all(isinstance(x, dict)
                    for x in (claim, verdict, receipt)):
             raise ValueError("judged event needs claim/verdict/receipt")
+        _validate_claim_shape(claim)
+        if set(verdict) != _VERDICT_KEYS:
+            raise ValueError(
+                f"verdict must have exactly {sorted(_VERDICT_KEYS)}")
+        if set(receipt) != _RECEIPT_KEYS:
+            raise ValueError(
+                f"receipt must have exactly {sorted(_RECEIPT_KEYS)}")
         body = {k: v for k, v in claim.items() if k != "created_at"}
         if sha256_hex(canonical(body)) != verdict.get("claim_hash"):
             raise ValueError(
@@ -597,33 +794,94 @@ class Planner:
                   "prev_hash", "recorded_at")}
         if sha256_hex(canonical(rbody)) != receipt["hash"]:
             raise ValueError("receipt hash does not recompute")
-        checks = verdict.get("checks")
-        if not isinstance(checks, list) or not checks or not all(
-                isinstance(c, dict)
-                and c.get("status") in ("pass", "fail", "missing")
-                for c in checks):
-            raise ValueError("verdict checks are malformed")
-        statuses = [c["status"] for c in checks]
-        if outcome == "ACCEPTED" and any(s != "pass" for s in statuses):
-            raise ValueError("ACCEPTED verdict with non-pass checks")
-        if outcome == "REJECTED" and "fail" not in statuses:
-            raise ValueError("REJECTED verdict without a fail check")
-        if outcome == "NEEDS_EVIDENCE" and (
-                "missing" not in statuses or "fail" in statuses):
-            raise ValueError("NEEDS_EVIDENCE verdict is inconsistent")
+        # Deterministic bindings the live path always produces.
+        if claim["action"]["actor"] != event["actor"] \
+                or claim["created_at"] != event["recorded_at"] \
+                or verdict.get("decided_at") != event["recorded_at"] \
+                or receipt.get("recorded_at") != event["recorded_at"] \
+                or claim["action"]["id"] != f"act-{event['seq']:06d}":
+            raise ValueError(
+                "judged event actor/time/action do not re-derive")
+        # The verdict itself is re-derived, never trusted: check
+        # skeleton + outcome from claim/evidence shape (M9).
+        _rederive_verdict(claim, verdict)
 
     @staticmethod
     def _validate_step_claim(event: dict, state: dict,
                              step: dict) -> None:
         claim = event["claim"]
-        meta = (claim.get("action") or {}).get("metadata") or {}
         if claim.get("claim_type") != step["claim_type"] \
                 or list(claim.get("required_evidence") or []) != \
                 list(step["required_evidence"]) \
-                or meta.get("plan_id") != event["plan_id"] \
-                or meta.get("step_id") != step["id"]:
+                or claim["action"]["kind"] != "plan_step" \
+                or claim["action"]["description"] != step["description"] \
+                or claim["action"]["metadata"] != {
+                    "plan_id": event["plan_id"], "step_id": step["id"]} \
+                or claim.get("id") != (
+                    f"{event['plan_id']}:{step['id']}:{event['seq']}") \
+                or claim.get("statement") != (
+                    f"plan {event['plan_id']} step {step['id']}: "
+                    f"{step['description']}"):
             raise ValueError(
                 "step claim does not commit to this plan step")
+        if any(ref["kind"] == "plan_report"
+               for ref in claim["evidence"]):
+            raise ValueError(
+                "plan_report is planner-internal completion evidence, "
+                "never step evidence")
+
+    @staticmethod
+    def _validate_completion_claim(event: dict, state: dict,
+                                   expected: dict) -> None:
+        claim = event["claim"]
+        blob = canonical(expected).encode("utf-8")
+        if claim.get("claim_type") != COMPLETION_CLAIM_TYPE \
+                or claim.get("required_evidence") != ["plan_report"] \
+                or claim["action"]["kind"] != "plan_completion" \
+                or claim["action"]["description"] != (
+                    f"plan {event['plan_id']} completed: "
+                    f"{state['plan']['goal']}") \
+                or claim["action"]["metadata"] != {
+                    "plan_id": event["plan_id"]} \
+                or claim.get("id") != (
+                    f"{event['plan_id']}:completion:{event['seq']}") \
+                or claim.get("statement") != (
+                    f"plan {event['plan_id']} is complete"):
+            raise ValueError(
+                "completion claim does not name this plan")
+        evidence = claim["evidence"]
+        if len(evidence) != 1 \
+                or evidence[0]["kind"] != "plan_report" \
+                or evidence[0]["id"] != f"plan:{event['plan_id']}:report" \
+                or evidence[0]["source"] != "planner:derived-state" \
+                or evidence[0]["captured_at"] != event["recorded_at"] \
+                or evidence[0]["size_bytes"] != len(blob) \
+                or evidence[0]["metadata"] != {} \
+                or evidence[0]["sha256"] != sha256_hex(blob):
+            raise ValueError(
+                "completion evidence does not commit to the "
+                "replayed report")
+        # Outcome re-derived from the replayed report itself: the
+        # report bytes are recorded, so this is exact, not shape
+        # only. ACCEPTED completion over pending/failed steps is
+        # semantically impossible and fails load.
+        outcomes = [s["outcome"] for s in expected["steps"]]
+        if all(o == "ACCEPTED" for o in outcomes):
+            derived, content = "ACCEPTED", "pass"
+        elif any(o == "REJECTED" for o in outcomes):
+            derived, content = "REJECTED", "fail"
+        else:
+            derived, content = "NEEDS_EVIDENCE", "missing"
+        checks = {c["name"]: c["status"]
+                  for c in event["verdict"]["checks"]}
+        if event["verdict"]["outcome"] != derived \
+                or checks.get("content:plan_report") != content \
+                or checks.get(
+                    f"integrity:plan:{event['plan_id']}:report") \
+                != "pass":
+            raise ValueError(
+                "completion outcome does not re-derive from the "
+                "replayed plan state")
 
     @staticmethod
     def _step_status(state: dict, step_id: str) -> str:
@@ -678,7 +936,18 @@ class Planner:
             raise ValueError("plan store event cap reached")
         event["hash"] = _event_hash(event)
         if len(canonical(event).encode("utf-8")) > MAX_EVENT_BYTES:
+            if receipt is not None:
+                self.ledger.receipts.pop()
             raise ValueError("plan event exceeds size cap")
+        # Single replay path: a live append must pass the same
+        # semantic re-derivation as a loaded log, before it is
+        # persisted, so live state can never diverge from replay.
+        try:
+            self._replay(self._events + [event])
+        except BaseException:
+            if receipt is not None:
+                self.ledger.receipts.pop()
+            raise
         self._events.append(event)
         try:
             self._save()
@@ -757,6 +1026,10 @@ class Planner:
         evidence = list(evidence) if evidence is not None else []
         if not all(isinstance(e, EvidenceRef) for e in evidence):
             raise ValueError("evidence must be EvidenceRef objects")
+        if any(e.kind == "plan_report" for e in evidence):
+            raise ValueError(
+                "plan_report is planner-internal completion evidence, "
+                "never step evidence")
         if evidence_data is not None and (
                 not isinstance(evidence_data, dict) or not all(
                     isinstance(k, str)

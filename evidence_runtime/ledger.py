@@ -16,14 +16,24 @@ objects arriving from outside that path (deserialized, forged, or
 mutated), it does not stop the gate's own callers.
 
 Phase 2 (identity.py) adds the asymmetric path: a verdict carrying
-an identity signature from a registered agent key (scope
-``verdict_sign``, nonce consumed in the identity log) is accepted
-when the ledger is given the identity registry, even without the
-per-process HMAC -- that is what lets a verdict produced in another
-process be recorded and verified by third parties. An identity
+an identity signature from a registered agent key (GRANTED scope
+``verdict_sign`` -- registration alone grants nothing; nonce
+consumed in the identity log via an authenticated nonce_use event
+signed by the verdict signer's key, so append() needs
+``signer_keypair``) is accepted when the ledger is given the
+identity registry, even without the per-process HMAC. An identity
 signature that is present but invalid is refused outright, never
-fallen back from. require_identity_signature=True refuses the
-HMAC-only path entirely.
+fallen back from.
+
+When an identity registry is supplied, identity signatures are
+required BY DEFAULT (require_identity_signature=None resolves to
+True); explicitly passing False re-enables the legacy HMAC path,
+and every receipt records its provenance -- ``"identity"`` vs
+``"legacy-hmac"`` -- via receipt_provenance()/provenance, so a
+legacy acceptance is never reported as identity-grade. Pin the
+registry with expected_registry_anchor /
+expected_genesis_fingerprint; mismatch fails closed at
+construction and at every append.
 """
 from __future__ import annotations
 
@@ -40,16 +50,61 @@ _RECEIPT_KEYS = {"seq", "claim_id", "outcome", "verdict_hash",
 
 class ReceiptLedger:
     def __init__(self, identity_registry=None,
-                 require_identity_signature: bool = False) -> None:
-        if type(require_identity_signature) is not bool:
+                 require_identity_signature: bool | None = None,
+                 *, expected_registry_anchor=None,
+                 expected_genesis_fingerprint: str | None = None
+                 ) -> None:
+        if require_identity_signature is not None and \
+                type(require_identity_signature) is not bool:
             raise ValueError(
-                "require_identity_signature must be a bool")
+                "require_identity_signature must be a bool or None")
+        if identity_registry is None and (
+                expected_registry_anchor is not None
+                or expected_genesis_fingerprint is not None):
+            raise ValueError(
+                "registry pins supplied without an identity registry")
         self.receipts: list[Receipt] = []
         self.identity_registry = identity_registry
-        self.require_identity_signature = require_identity_signature
+        # A supplied registry means identity-grade by default;
+        # legacy HMAC acceptance must be opted into explicitly.
+        self.require_identity_signature = (
+            identity_registry is not None
+            if require_identity_signature is None
+            else require_identity_signature)
+        self.expected_registry_anchor = expected_registry_anchor
+        self.expected_genesis_fingerprint = \
+            expected_genesis_fingerprint
+        self._provenance: list[str] = []
+        self._check_registry_pins()
+
+    def _check_registry_pins(self) -> None:
+        if self.identity_registry is not None:
+            self.identity_registry.check_expected()
+            if self.expected_registry_anchor is not None or \
+                    self.expected_genesis_fingerprint is not None:
+                self.identity_registry.check_expected(
+                    expected_anchor=self.expected_registry_anchor,
+                    expected_genesis_fingerprint=
+                    self.expected_genesis_fingerprint)
+
+    @property
+    def provenance(self) -> list[str]:
+        """Per-receipt acceptance path, in seq order: "identity",
+        "legacy-hmac", or "unverified-loaded" (from_jsonl)."""
+        return list(self._provenance)
+
+    def receipt_provenance(self, seq: int) -> str:
+        if type(seq) is not int or not 1 <= seq <= len(self._provenance):
+            raise ValueError(f"unknown receipt seq: {seq!r}")
+        return self._provenance[seq - 1]
 
     def append(self, verdict: Verdict,
-               recorded_at: str | None = None) -> Receipt:
+               recorded_at: str | None = None,
+               *, signer_keypair=None) -> Receipt:
+        """signer_keypair is the verdict signer's keypair, required
+        for identity-signed verdicts: consuming the nonce records
+        an authenticated nonce_use event signed by that key."""
+        self._check_registry_pins()
         # Never record a verdict the gate did not produce. Shape
         # validation alone is not provenance: an invented ACCEPTED
         # verdict with plausible checks passes validate(), so the
@@ -73,7 +128,9 @@ class ReceiptLedger:
             self.identity_registry.verify_signed_payload(
                 identity_sig, expected_context=CTX_VERDICT,
                 expected_fields=verdict_identity_fields(verdict),
-                scope="verdict_sign", consume_nonce=True)
+                scope="verdict_sign", consume_nonce=True,
+                nonce_signer_keypair=signer_keypair)
+            provenance = "identity"
         elif self.require_identity_signature:
             raise ValueError(
                 "this ledger requires an identity-signed verdict; "
@@ -83,6 +140,8 @@ class ReceiptLedger:
                 "refusing to record a verdict without a valid gate "
                 "signature: only verdicts produced by gate.evaluate() "
                 "in this process can be recorded")
+        else:
+            provenance = "legacy-hmac"
         prev = self.receipts[-1].hash if self.receipts else GENESIS
         receipt = Receipt(
             seq=len(self.receipts) + 1, claim_id=verdict.claim_id,
@@ -91,6 +150,7 @@ class ReceiptLedger:
             recorded_at=recorded_at or now_iso())
         receipt.hash = receipt.compute_hash()
         self.receipts.append(receipt)
+        self._provenance.append(provenance)
         return receipt
 
     def anchor(self) -> tuple[int, str]:
@@ -144,7 +204,7 @@ class ReceiptLedger:
                          for r in self.receipts)
 
     @classmethod
-    def from_jsonl(cls, text: str) -> "ReceiptLedger":
+    def from_jsonl(cls, text: str, **kwargs) -> "ReceiptLedger":
         """Load receipts with strict shape validation.
 
         Duplicate JSON keys, non-integer seq, unknown outcomes, and
@@ -154,7 +214,7 @@ class ReceiptLedger:
         an externally stored anchor."""
         if not isinstance(text, str):
             raise ValueError("ledger JSONL must be a string")
-        ledger = cls()
+        ledger = cls(**kwargs)
         for line in text.splitlines():
             if not line.strip():
                 continue
@@ -180,4 +240,6 @@ class ReceiptLedger:
                 seq=d["seq"], claim_id=d["claim_id"], outcome=d["outcome"],
                 verdict_hash=d["verdict_hash"], prev_hash=d["prev_hash"],
                 recorded_at=d["recorded_at"], hash=d["hash"]))
+            # Loaded receipts carry no acceptance evidence.
+            ledger._provenance.append("unverified-loaded")
         return ledger

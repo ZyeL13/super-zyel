@@ -41,14 +41,30 @@ Reconstructed artifacts (backfilled after the fact, like
 IMP-REAL-001, whose original proposal metadata was not preserved)
 carry a ``reconstruction`` block naming what was rebuilt and when.
 If the only failing check is the receipt<->verdict binding and the
-reconstruction block declares that gap, the status is
-``PASS_WITH_RECONSTRUCTION_GAP`` -- never a plain PASS. The gap is
-reported, not papered over.
+reconstruction block is fully formed (original hash matching the
+receipt, rebuilt fields named, reconstruction timestamp after the
+receipt, explanatory note), the status is
+``PASS_WITH_RECONSTRUCTION_GAP`` -- never a plain PASS, and the CLI
+exits 3 for it, never 0. A declaration is not provenance: anyone
+can write one, so a forged receipt plus a tidy declaration reaches
+at most a non-zero-exit gap status that automation cannot mistake
+for a pass. The gap is reported, not papered over.
+
+Applying through ``apply_and_record_cycle`` pre-validates the
+artifact target (safe proposal id, real ``cycles/`` directory, no
+symlinked or pre-existing artifact file) *before* anything is
+applied, and rolls the skill, registry, and ledger back if the
+artifact write still fails afterwards: through this API there is
+no applied cycle without its artifact. ``apply_proposal`` in
+``self_improve`` remains a lower-level public API that applies
+without emitting an artifact; the mandatory-artifact guarantee
+covers the ``apply_and_record_cycle`` path only.
 """
 from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 from .eval_runner import EvalSuiteError, parse_suite, pass_rates, score_suite
@@ -67,6 +83,27 @@ APPROVAL_NOTE = (
     "the eval/verdict/receipt binding from committed contents; it "
     "cannot prove who approved, or the exact approval moment.")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_TOP_LEVEL_FIELDS = {"format", "version", "proposal", "eval",
+                     "verdict", "receipt", "approval", "reconstruction"}
+_RECONSTRUCTION_FIELDS = {"original_verdict_hash",
+                          "original_verdict_hash_reproducible",
+                          "reconstructed_fields", "reconstructed_at",
+                          "note"}
+
+
+def _parse_iso(value) -> datetime | None:
+    """Parse an ISO-8601 timestamp; naive or malformed is refused.
+
+    Shape check only: a parseable timestamp proves nothing about
+    when anything actually happened."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def build_cycle_artifact(proposal: SkillPatchProposal, verdict: Verdict,
@@ -114,28 +151,51 @@ def build_cycle_artifact(proposal: SkillPatchProposal, verdict: Verdict,
     return artifact
 
 
+def _artifact_target(registry: SkillRegistry,
+                     proposal_id) -> Path:
+    """Validate (and if needed create) the artifact destination.
+
+    Everything that can refuse emission is checked here, before any
+    apply: the proposal id as a filename (no separators, traversal,
+    or leading dot), ``cycles/`` as a real directory (created when
+    absent, refused when a symlink or a non-directory), and the
+    artifact file itself (refused when symlinked, and refused when
+    it already exists -- an artifact is never silently overwritten;
+    a second cycle needs a new proposal id)."""
+    if not isinstance(proposal_id, str) or \
+            not _ID_RE.match(proposal_id) or ".." in proposal_id:
+        raise ValueError(f"proposal id is not a safe filename: "
+                         f"{proposal_id!r}")
+    cycles = registry.root / "cycles"
+    if cycles.is_symlink():
+        raise ValueError("cycles/ must not be a symlink")
+    if cycles.exists() and not cycles.is_dir():
+        raise ValueError("cycles/ exists and is not a directory")
+    cycles.mkdir(exist_ok=True)
+    if cycles.is_symlink() or not cycles.is_dir():
+        raise ValueError("cycles/ must be a real directory")
+    path = cycles / f"{proposal_id}.json"
+    if path.is_symlink():
+        raise ValueError(f"cycle artifact must not be a symlink: {path}")
+    if path.exists():
+        raise ValueError(
+            f"cycle artifact already exists, refusing to overwrite: "
+            f"{path}")
+    return path
+
+
 def write_cycle_artifact(registry: SkillRegistry,
                          proposal: SkillPatchProposal, verdict: Verdict,
                          receipt: Receipt, *, base_content: str,
                          approved_by: str,
                          approved_at: str | None = None,
                          reconstruction: dict | None = None) -> Path:
-    """Write skills/cycles/<proposal-id>.json next to the registry.
-
-    The proposal id becomes a filename, so it is validated as one:
-    no separators, no traversal, no leading dot."""
-    if not _ID_RE.match(proposal.id or "") or ".." in proposal.id:
-        raise ValueError(f"proposal id is not a safe filename: "
-                         f"{proposal.id!r}")
+    """Write skills/cycles/<proposal-id>.json next to the registry."""
+    path = _artifact_target(registry, proposal.id)
     artifact = build_cycle_artifact(
         proposal, verdict, receipt, approved_by=approved_by,
         approved_at=approved_at, reconstruction=reconstruction)
     artifact["proposal"]["base_content"] = base_content
-    cycles = registry.root / "cycles"
-    if cycles.is_symlink():
-        raise ValueError("cycles/ must not be a symlink")
-    cycles.mkdir(exist_ok=True)
-    path = cycles / f"{proposal.id}.json"
     _atomic_write(path, (json.dumps(artifact, indent=2,
                                      ensure_ascii=False) + "\n").encode())
     return path
@@ -151,22 +211,60 @@ def apply_and_record_cycle(registry: SkillRegistry,
                            ) -> tuple[Receipt, Path]:
     """Apply an approved proposal and emit its cycle artifact.
 
-    Base content is captured *before* apply overwrites it; without
-    it the artifact could not be re-scored by a verifier. If the
-    artifact write fails after apply, the exception propagates --
-    an applied cycle without its artifact is exactly the N1 gap,
-    so it must be loud, never silent."""
+    Audit M2: emission is pre-validated *before* apply (artifact
+    target, approval fields, eval evidence presence, base content),
+    so an unsafe proposal id or a planted ``cycles/`` symlink
+    refuses with nothing applied. If the artifact write still fails
+    after apply, skill file, registry entry/file, and ledger are
+    rolled back to the pre-apply snapshot and the exception
+    propagates: through this API there is no applied cycle without
+    its artifact, and no silent half-state. Base content is
+    captured before apply overwrites it; without it the artifact
+    could not be re-scored by a verifier."""
     entry = registry.get(proposal.skill_name)
     if entry is None:
         raise ValueError(f"unknown skill: {proposal.skill_name}")
-    base_content = registry.skill_bytes(entry).decode("utf-8")
+    # --- pre-validate everything artifact emission needs ---
+    _artifact_target(registry, proposal.id)
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise ValueError("approved_by must be a non-empty string")
+    if approved_at is not None and _parse_iso(approved_at) is None:
+        raise ValueError(
+            f"approved_at is not an ISO timestamp: {approved_at!r}")
+    if proposal.eval_report is None or proposal.eval_evidence is None:
+        raise ValueError("cycle artifact needs the eval report + evidence")
+    base_bytes = registry.skill_bytes(entry)
+    base_content = base_bytes.decode("utf-8")
+    if sha256_hex(base_bytes) != proposal.base_sha256:
+        raise ValueError(
+            "base hash drift: skill changed since the proposal was "
+            "evaluated; re-propose against the current version")
+    # --- snapshot for rollback if emission fails after apply ---
+    old_version, old_sha = entry.version, entry.sha256
+    old_registry_bytes = registry.registry_path.read_bytes()
+    receipts_before = len(getattr(ledger, "receipts", []))
+    skill_path = registry._guarded_path(entry)
     receipt = apply_proposal(registry, proposal, verdict, ledger,
                              human_approved=human_approved,
                              recorded_at=recorded_at)
-    path = write_cycle_artifact(
-        registry, proposal, verdict, receipt,
-        base_content=base_content, approved_by=approved_by,
-        approved_at=approved_at)
+    try:
+        path = write_cycle_artifact(
+            registry, proposal, verdict, receipt,
+            base_content=base_content, approved_by=approved_by,
+            approved_at=approved_at)
+    except BaseException:
+        receipts = getattr(ledger, "receipts", None)
+        if receipts is not None:
+            del receipts[receipts_before:]
+        entry.version, entry.sha256 = old_version, old_sha
+        for target, data in ((skill_path, base_bytes),
+                             (registry.registry_path,
+                              old_registry_bytes)):
+            try:
+                _atomic_write(target, data)
+            except Exception:
+                pass  # best effort; original failure propagates
+        raise
     return receipt, path
 
 
@@ -191,19 +289,31 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
     if not isinstance(artifact, dict):
         return fail("artifact:format", "artifact is not a JSON object")
     if artifact.get("format") != ARTIFACT_FORMAT or \
+            type(artifact.get("version")) is not int or \
             artifact.get("version") != ARTIFACT_VERSION:
         return fail("artifact:format",
                     f"unknown format/version: {artifact.get('format')!r} "
                     f"v{artifact.get('version')!r}")
     checks.append(_check("artifact:format", True,
                          f"{ARTIFACT_FORMAT} v{ARTIFACT_VERSION}"))
+    extra_fields = sorted(set(artifact) - _TOP_LEVEL_FIELDS)
+    checks.append(_check(
+        "artifact:fields", not extra_fields,
+        "no unrecognised top-level fields"
+        if not extra_fields else
+        f"unrecognised top-level fields: {extra_fields}"))
 
-    prop = artifact.get("proposal") or {}
-    ev = artifact.get("eval") or {}
-    report = ev.get("report") or {}
-    verdict_d = artifact.get("verdict") or {}
-    receipt_d = artifact.get("receipt") or {}
-    approval = artifact.get("approval") or {}
+    def _sub(name: str) -> dict:
+        value = artifact.get(name)
+        return value if isinstance(value, dict) else {}
+
+    prop = _sub("proposal")
+    ev = _sub("eval")
+    report = ev.get("report") if isinstance(ev.get("report"), dict) \
+        else {}
+    verdict_d = _sub("verdict")
+    receipt_d = _sub("receipt")
+    approval = _sub("approval")
 
     # --- proposal contents hash to what they claim ---
     base_content = prop.get("base_content")
@@ -348,6 +458,19 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
         receipt_hash_ok = receipt.compute_hash() == receipt.hash
     except (TypeError, ValueError) as exc:
         return fail("receipt:shape", f"receipt malformed: {exc}")
+    seq = receipt_d.get("seq")
+    shape_ok = (
+        type(seq) is int and seq > 0
+        and isinstance(receipt_d.get("prev_hash"), str)
+        and bool(_SHA256_RE.match(receipt_d["prev_hash"]))
+        and isinstance(receipt_d.get("verdict_hash"), str)
+        and bool(_SHA256_RE.match(receipt_d["verdict_hash"]))
+        and isinstance(receipt_d.get("hash"), str)
+        and bool(_SHA256_RE.match(receipt_d["hash"])))
+    checks.append(_check(
+        "receipt:shape", shape_ok,
+        "seq is a positive int; prev/verdict/receipt hashes are "
+        "sha256-shaped (genesis prev_hash is the zero hash)"))
     checks.append(_check(
         "receipt:hash", receipt_hash_ok,
         "receipt hash recomputes from its fields"))
@@ -376,16 +499,105 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
         "human approval attested by the operator (attestation, "
         "not identity proof)"))
 
+    # --- timestamps: shape only, never provenance ---
+    reconstruction = artifact.get("reconstruction")
+    bad_timestamps = [
+        name for name, value in (
+            ("proposal.created_at", prop.get("created_at")),
+            ("eval.evidence_captured_at",
+             ev.get("evidence_captured_at")),
+            ("verdict.decided_at", verdict_d.get("decided_at")),
+            ("receipt.recorded_at", receipt_d.get("recorded_at")),
+        ) if _parse_iso(value) is None]
+    approved_at = approval.get("approved_at")
+    if approved_at is None:
+        # A missing approval time is only honest when the artifact
+        # declares itself reconstructed; otherwise it is a hole.
+        if not isinstance(reconstruction, dict):
+            bad_timestamps.append(
+                "approval.approved_at (null without reconstruction)")
+    elif _parse_iso(approved_at) is None:
+        bad_timestamps.append("approval.approved_at")
+    checks.append(_check(
+        "timestamps:iso", not bad_timestamps,
+        "all timestamps ISO-parseable (shape check, not provenance)"
+        if not bad_timestamps else
+        f"unparseable/missing timestamps: {bad_timestamps}"))
+
+    # --- reconstruction declaration: fully formed or it earns
+    # nothing. A declaration is not provenance (anyone can write
+    # one); it only ever downgrades FAIL to a gap status the CLI
+    # exits non-zero for. ---
+    reconstruction_valid = False
+    if reconstruction is not None:
+        errors = _reconstruction_errors(reconstruction, receipt_d)
+        reconstruction_valid = not errors
+        checks.append(_check(
+            "reconstruction:declaration", reconstruction_valid,
+            "reconstruction block fully formed: original hash "
+            "matches receipt, rebuilt fields named, reconstructed "
+            "after the receipt, gap explained"
+            if reconstruction_valid else
+            f"reconstruction declaration invalid: {errors}"))
+
     failed = [c for c in checks if c["status"] != "pass"]
     if not failed:
         return {"status": "PASS", "checks": checks}
-    reconstruction = artifact.get("reconstruction") or {}
-    if [c["name"] for c in failed] == ["receipt:verdict_binding"] and \
-            reconstruction.get("original_verdict_hash_reproducible") \
-            is False:
+    if [c["name"] for c in failed] == ["receipt:verdict_binding"] \
+            and reconstruction_valid:
         return {"status": "PASS_WITH_RECONSTRUCTION_GAP",
                 "checks": checks}
     return {"status": "FAIL", "checks": checks}
+
+
+def _reconstruction_errors(reconstruction, receipt_d: dict) -> list[str]:
+    """Validate a reconstruction declaration against the receipt.
+
+    Every field is required and checked: a bare
+    ``{"original_verdict_hash_reproducible": false}`` -- the audit
+    M1 forgery -- earns nothing."""
+    if not isinstance(reconstruction, dict):
+        return ["reconstruction is not an object"]
+    errors = []
+    extra = sorted(set(reconstruction) - _RECONSTRUCTION_FIELDS)
+    if extra:
+        errors.append(f"unrecognised fields: {extra}")
+    missing = sorted(_RECONSTRUCTION_FIELDS - set(reconstruction))
+    if missing:
+        errors.append(f"missing fields: {missing}")
+    original = reconstruction.get("original_verdict_hash")
+    if not isinstance(original, str) or \
+            not _SHA256_RE.match(original):
+        errors.append("original_verdict_hash is not sha256-shaped")
+    elif original != receipt_d.get("verdict_hash"):
+        errors.append(
+            "original_verdict_hash does not equal the receipt's "
+            "verdict_hash")
+    if reconstruction.get("original_verdict_hash_reproducible") \
+            is not False:
+        errors.append(
+            "original_verdict_hash_reproducible must be exactly "
+            "false (bool)")
+    fields = reconstruction.get("reconstructed_fields")
+    if not isinstance(fields, list) or not fields or any(
+            not isinstance(f, str) or not f.strip() for f in fields) \
+            or len(set(fields)) != len(fields):
+        errors.append(
+            "reconstructed_fields must be a non-empty list of "
+            "unique field names")
+    reconstructed_at = _parse_iso(
+        reconstruction.get("reconstructed_at"))
+    recorded_at = _parse_iso(receipt_d.get("recorded_at"))
+    if reconstructed_at is None:
+        errors.append("reconstructed_at is not an ISO timestamp")
+    elif recorded_at is not None and reconstructed_at <= recorded_at:
+        errors.append(
+            "reconstructed_at is not after the receipt recorded_at "
+            "(timeline incoherent)")
+    note = reconstruction.get("note")
+    if not isinstance(note, str) or not note.strip():
+        errors.append("note must explain the gap")
+    return errors
 
 
 def load_cycle_artifact(path: str | Path) -> dict:

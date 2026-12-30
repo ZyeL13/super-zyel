@@ -1,4 +1,5 @@
-"""Cycle artifacts (audit d97dafb N1) + README CLI commands (N2).
+"""Cycle artifacts (audit d97dafb N1) + README CLI commands (N2),
+hardened after journal audit 7a974e8 (M1/M2 + L1/L2/L3).
 
 N1: a receipt alone is opaque; the committed cycle artifact must let
 a verifier recompute claim/verdict/receipt binding from contents,
@@ -6,8 +7,18 @@ and a hand-forged receipt must FAIL. The backfilled IMP-REAL-001
 artifact is reconstructed and must say so: PASS_WITH_RECONSTRUCTION
 _GAP, never plain PASS.
 
-N2: every README-advertised CLI command exits 0 at HEAD, covered
-here so a broken demo cannot ship silently again.
+M1: the reconstruction-gap status was self-declared -- a forged
+receipt plus a bare declaration reached exit 0. Now the declaration
+is fully validated and the gap status exits 3, never 0: a
+declaration is not provenance.
+
+M2: apply_and_record_cycle applied before validating the artifact
+target, so an unsafe id or planted cycles/ symlink left an applied
+cycle with no artifact. Emission is pre-validated and rolled back.
+
+N2/L3: README CLI commands exit as documented at HEAD (verify-cycle
+on the reconstructed artifact exits 3); extra arguments are usage
+errors (exit 2), never silently ignored.
 """
 import copy
 import json
@@ -17,7 +28,9 @@ from pathlib import Path
 
 import pytest
 
-from evidence_runtime.cli import _DEMO_PROPOSED, _demo_registry
+from evidence_runtime import cycle as cycle_mod
+from evidence_runtime.cli import (_DEMO_PROPOSED, _demo_registry, main,
+                                  run_verify_cycle)
 from evidence_runtime.cycle import (apply_and_record_cycle,
                                     load_cycle_artifact,
                                     verify_cycle_artifact,
@@ -130,6 +143,16 @@ def test_backfilled_imp_real_001_is_honest_gap():
     recon = artifact["reconstruction"]
     assert recon["original_verdict_hash_reproducible"] is False
     assert recon["original_verdict_hash"].startswith("827116a6")
+    # L2: rebuilt fields named completely, base cited at a public
+    # commit that exists (504a2c6), not a local-only hash.
+    for field in ("proposal.rationale", "eval.evidence_id",
+                  "eval.evidence_source", "verdict.checks",
+                  "approval.approved_by", "proposal.created_at",
+                  "eval.evidence_captured_at", "verdict.decided_at",
+                  "approval.approved_at"):
+        assert field in recon["reconstructed_fields"]
+    assert "504a2c6" in recon["note"]
+    assert "69f38f8" not in recon["note"]
     assert artifact["receipt"]["hash"].startswith("de1de0e4")
     assert artifact["approval"]["approved_at"] is None
     # Committed contents are the real base -> v0.1.1 pair.
@@ -150,10 +173,313 @@ def test_backfilled_imp_real_001_is_honest_gap():
     ["demo"],
     ["improve-demo"],
     ["eval"],
-    ["verify-cycle", "skills/cycles/IMP-REAL-001.json"],
 ])
 def test_readme_cli_commands_exit_zero(argv):
     proc = subprocess.run(
         [sys.executable, "-m", "evidence_runtime", *argv],
         cwd=ROOT, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_verify_cycle_gap_exits_three_not_zero():
+    # M1: the reconstructed IMP-REAL-001 artifact is a gap, and
+    # automation must never read it as a pass.
+    proc = subprocess.run(
+        [sys.executable, "-m", "evidence_runtime", "verify-cycle",
+         "skills/cycles/IMP-REAL-001.json"],
+        cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 3, proc.stdout + proc.stderr
+    assert "PASS_WITH_RECONSTRUCTION_GAP" in proc.stdout
+
+
+@pytest.mark.parametrize("argv", [
+    ["demo", "extra"],
+    ["improve-demo", "extra"],
+    ["eval", "extra"],
+    ["verify-cycle"],
+    ["verify-cycle", "a.json", "extra"],
+    ["bogus-command"],
+])
+def test_cli_extra_args_are_usage_errors(argv):
+    # L3: extra arguments exit 2, never silently ignored.
+    assert main(argv) == 2
+
+
+# --- M1: reconstruction declaration is not provenance ---
+
+def _forged_artifact(applied_cycle):
+    registry, _, _, _, path = applied_cycle
+    artifact = load_cycle_artifact(path)
+    forged = Receipt(seq=1, claim_id="IMP-T01", outcome="ACCEPTED",
+                     verdict_hash="a" * 64, prev_hash="0" * 64,
+                     recorded_at=T0)
+    forged.hash = forged.compute_hash()
+    artifact["receipt"] = forged.to_dict()
+    return registry, artifact
+
+
+def _valid_declaration():
+    return {
+        "original_verdict_hash": "a" * 64,
+        "original_verdict_hash_reproducible": False,
+        "reconstructed_fields": ["verdict.decided_at"],
+        "reconstructed_at": "2026-12-30T00:00:00+00:00",
+        "note": "original metadata was not preserved",
+    }
+
+
+def test_forged_receipt_bare_declaration_fails(applied_cycle):
+    # The exact M1 forgery: forged receipt + one-field declaration.
+    registry, artifact = _forged_artifact(applied_cycle)
+    artifact["reconstruction"] = {
+        "original_verdict_hash_reproducible": False}
+    result = verify_cycle_artifact(artifact, registry)
+    assert result["status"] == "FAIL"
+    failed = {c["name"] for c in result["checks"]
+              if c["status"] != "pass"}
+    assert "reconstruction:declaration" in failed
+
+
+def test_forged_receipt_full_declaration_is_gap_never_pass(
+        applied_cycle, tmp_path):
+    # Even a fully formed declaration only downgrades FAIL to the
+    # gap status, and the CLI exits 3 for it -- never 0.
+    registry, artifact = _forged_artifact(applied_cycle)
+    artifact["reconstruction"] = _valid_declaration()
+    result = verify_cycle_artifact(artifact, registry)
+    assert result["status"] == "PASS_WITH_RECONSTRUCTION_GAP"
+    # Same shape against the repo registry via the CLI path: use
+    # the committed IMP-REAL-001 artifact, whose receipt is the
+    # one a forger would imitate.
+    assert run_verify_cycle(
+        str(ROOT / "skills" / "cycles" / "IMP-REAL-001.json"),
+        out=lambda *a: None) == 3
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.update(original_verdict_hash="b" * 64),
+    lambda d: d.update(original_verdict_hash_reproducible=True),
+    lambda d: d.update(original_verdict_hash_reproducible="false"),
+    lambda d: d.update(reconstructed_fields=[]),
+    lambda d: d.update(reconstructed_fields=["x", "x"]),
+    lambda d: d.update(reconstructed_fields="verdict.decided_at"),
+    lambda d: d.update(reconstructed_at="not-a-time"),
+    lambda d: d.update(reconstructed_at=T0),  # not after receipt
+    lambda d: d.update(note=""),
+    lambda d: d.update(extra_field="surprise"),
+    lambda d: d.pop("note"),
+])
+def test_invalid_reconstruction_declaration_fails(applied_cycle,
+                                                  mutate):
+    registry, artifact = _forged_artifact(applied_cycle)
+    declaration = _valid_declaration()
+    mutate(declaration)
+    artifact["reconstruction"] = declaration
+    assert verify_cycle_artifact(artifact, registry)["status"] == \
+        "FAIL"
+
+
+def test_genuine_pass_artifact_exits_zero(tmp_path):
+    # IMP-REAL-001 contents with the binding honestly repaired
+    # (receipt commits to the committed verdict, no reconstruction
+    # block, approval time present) is a clean PASS, exit 0.
+    artifact = load_cycle_artifact(
+        ROOT / "skills" / "cycles" / "IMP-REAL-001.json")
+    del artifact["reconstruction"]
+    artifact["approval"]["approved_at"] = \
+        "2026-12-29T06:19:10+00:00"
+    from evidence_runtime.schema import Check, Outcome, Verdict
+    verdict = Verdict(
+        outcome=Outcome(artifact["verdict"]["outcome"]),
+        claim_id=artifact["verdict"]["claim_id"],
+        claim_hash=artifact["verdict"]["claim_hash"],
+        checks=[Check(c["name"], c["status"], c["detail"])
+                for c in artifact["verdict"]["checks"]],
+        evidence_refs=artifact["verdict"]["evidence_refs"],
+        rationale=artifact["verdict"]["rationale"],
+        decided_at=artifact["verdict"]["decided_at"])
+    receipt = Receipt(
+        seq=1, claim_id="IMP-REAL-001", outcome="ACCEPTED",
+        verdict_hash=verdict.reproducibility_hash(),
+        prev_hash="0" * 64,
+        recorded_at=artifact["receipt"]["recorded_at"])
+    receipt.hash = receipt.compute_hash()
+    artifact["receipt"] = receipt.to_dict()
+    path = tmp_path / "IMP-REAL-001.json"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    assert run_verify_cycle(str(path), out=lambda *a: None) == 0
+
+
+# --- L1: artifact shape checks ---
+
+@pytest.mark.parametrize("mutate", [
+    lambda a: a.update(version=True),
+    lambda a: a.update(version="1"),
+    lambda a: a.update(surprise_field={}),
+    lambda a: a["proposal"].update(created_at="garbage"),
+    lambda a: a["verdict"].update(decided_at="2026-12-29"),
+    lambda a: a["receipt"].update(recorded_at=None),
+    lambda a: a["approval"].update(approved_at=None),
+    lambda a: a["approval"].update(approved_at="soon"),
+    lambda a: a["receipt"].update(seq=0),
+    lambda a: a["receipt"].update(seq=True),
+    lambda a: a["receipt"].update(seq=1.0),
+    lambda a: a["receipt"].update(prev_hash="genesis"),
+])
+def test_artifact_shape_violations_fail(applied_cycle, mutate):
+    registry, _, _, _, path = applied_cycle
+    artifact = load_cycle_artifact(path)
+    mutate(artifact)
+    # Receipt mutations break its hash too; shape must fail in its
+    # own right, and nothing here may reach PASS/gap.
+    assert verify_cycle_artifact(artifact, registry)["status"] == \
+        "FAIL"
+
+
+def test_receipt_shape_check_names_the_problem(applied_cycle):
+    registry, _, _, _, path = applied_cycle
+    artifact = load_cycle_artifact(path)
+    artifact["receipt"]["seq"] = 0
+    receipt = Receipt(
+        seq=0, claim_id=artifact["receipt"]["claim_id"],
+        outcome="ACCEPTED",
+        verdict_hash=artifact["receipt"]["verdict_hash"],
+        prev_hash=artifact["receipt"]["prev_hash"],
+        recorded_at=artifact["receipt"]["recorded_at"])
+    receipt.hash = receipt.compute_hash()
+    artifact["receipt"] = receipt.to_dict()
+    result = verify_cycle_artifact(artifact, registry)
+    failed = {c["name"] for c in result["checks"]
+              if c["status"] != "pass"}
+    assert result["status"] == "FAIL"
+    assert failed == {"receipt:shape"}
+
+
+# --- M2: no applied cycle without its artifact ---
+
+def _fresh_proposal(registry, pid="IMP-T02"):
+    entry = registry.get("demo-claims")
+    proposal = SkillPatchProposal(
+        id=pid, skill_name=entry.name, base_version=entry.version,
+        base_sha256=entry.sha256, proposed_content=_DEMO_PROPOSED,
+        rationale="add eval rule", diff_summary="add eval rule",
+        created_at=T0)
+    TrustedEvalRunner(registry).evaluate_proposal(
+        proposal, evidence_id=f"eval:{pid}", captured_at=T0)
+    verdict = evaluate_proposal(registry, proposal, decided_at=T0)
+    return proposal, verdict
+
+
+def _snapshot(registry, ledger):
+    entry = registry.get("demo-claims")
+    return {
+        "skill": registry.skill_bytes(entry),
+        "registry_file": registry.registry_path.read_bytes(),
+        "version": entry.version, "sha256": entry.sha256,
+        "receipts": list(ledger.receipts),
+    }
+
+
+def _assert_unchanged(registry, ledger, snap):
+    now = _snapshot(registry, ledger)
+    assert now == snap
+    assert not registry.verify()
+
+
+@pytest.fixture()
+def fresh_registry(tmp_path):
+    return _demo_registry(tmp_path / "skills")
+
+
+def test_unsafe_id_refused_before_apply(fresh_registry):
+    registry = fresh_registry
+    ledger = ReceiptLedger()
+    proposal, verdict = _fresh_proposal(registry, pid="../escape")
+    snap = _snapshot(registry, ledger)
+    with pytest.raises(ValueError):
+        apply_and_record_cycle(
+            registry, proposal, verdict, ledger,
+            human_approved=True, approved_by="op", approved_at=T0,
+            recorded_at=T0)
+    _assert_unchanged(registry, ledger, snap)
+
+
+def test_cycles_symlink_refused_before_apply(fresh_registry,
+                                             tmp_path):
+    registry = fresh_registry
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (registry.root / "cycles").symlink_to(outside,
+                                          target_is_directory=True)
+    ledger = ReceiptLedger()
+    proposal, verdict = _fresh_proposal(registry)
+    snap = _snapshot(registry, ledger)
+    with pytest.raises(ValueError):
+        apply_and_record_cycle(
+            registry, proposal, verdict, ledger,
+            human_approved=True, approved_by="op", approved_at=T0,
+            recorded_at=T0)
+    _assert_unchanged(registry, ledger, snap)
+    assert list(outside.iterdir()) == []
+
+
+def test_artifact_target_symlink_and_existing_refused(
+        fresh_registry, tmp_path):
+    registry = fresh_registry
+    cycles = registry.root / "cycles"
+    cycles.mkdir()
+    victim = tmp_path / "victim.json"
+    victim.write_text("do not touch", encoding="utf-8")
+    (cycles / "IMP-T02.json").symlink_to(victim)
+    ledger = ReceiptLedger()
+    proposal, verdict = _fresh_proposal(registry)
+    snap = _snapshot(registry, ledger)
+    with pytest.raises(ValueError):
+        apply_and_record_cycle(
+            registry, proposal, verdict, ledger,
+            human_approved=True, approved_by="op", approved_at=T0,
+            recorded_at=T0)
+    _assert_unchanged(registry, ledger, snap)
+    assert victim.read_text(encoding="utf-8") == "do not touch"
+
+    # Pre-existing artifact: never silently overwritten.
+    (cycles / "IMP-T02.json").unlink()
+    (cycles / "IMP-T02.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError):
+        apply_and_record_cycle(
+            registry, proposal, verdict, ledger,
+            human_approved=True, approved_by="op", approved_at=T0,
+            recorded_at=T0)
+    _assert_unchanged(registry, ledger, snap)
+    assert (cycles / "IMP-T02.json").read_text(
+        encoding="utf-8") == "{}"
+
+
+def test_artifact_write_failure_rolls_back_apply(fresh_registry,
+                                                 monkeypatch):
+    registry = fresh_registry
+    ledger = ReceiptLedger()
+    proposal, verdict = _fresh_proposal(registry)
+    snap = _snapshot(registry, ledger)
+    real_write = cycle_mod._atomic_write
+
+    def failing_write(path, data):
+        if path.parent.name == "cycles":
+            raise OSError("injected artifact write failure")
+        return real_write(path, data)
+
+    monkeypatch.setattr(cycle_mod, "_atomic_write", failing_write)
+    with pytest.raises(OSError):
+        apply_and_record_cycle(
+            registry, proposal, verdict, ledger,
+            human_approved=True, approved_by="op", approved_at=T0,
+            recorded_at=T0)
+    monkeypatch.undo()
+    _assert_unchanged(registry, ledger, snap)
+    assert not (registry.root / "cycles" / "IMP-T02.json").exists()
+    # And the same proposal still applies cleanly afterwards:
+    # rollback left no drift behind.
+    receipt, path = apply_and_record_cycle(
+        registry, proposal, verdict, ledger, human_approved=True,
+        approved_by="op", approved_at=T0, recorded_at=T0)
+    assert path.exists() and len(ledger.receipts) == 1

@@ -259,8 +259,10 @@ def run_eval(out=print) -> int:
 def run_verify_cycle(path: str, out=print) -> int:
     """Recompute a committed cycle artifact (skills/cycles/*.json).
 
-    Exit 0 on PASS and on PASS_WITH_RECONSTRUCTION_GAP (the gap is
-    printed, not hidden); exit 1 on FAIL."""
+    Exit codes: 0 only on a clean PASS; 3 on
+    PASS_WITH_RECONSTRUCTION_GAP (a declared reconstruction is not
+    provenance, so automation must never read the gap as a pass);
+    1 on FAIL; 2 on usage errors."""
     skills = Path(__file__).resolve().parent.parent / "skills"
     try:
         artifact = load_cycle_artifact(path)
@@ -273,22 +275,27 @@ def run_verify_cycle(path: str, out=print) -> int:
     out(f"verify-cycle {prop_id}: {result['status']}")
     for c in result["checks"]:
         out(f"    {c['status'].upper():4} {c['name']}: {c['detail']}")
-    reconstruction = artifact.get("reconstruction") or {}
-    if reconstruction.get("note"):
+    reconstruction = artifact.get("reconstruction")
+    if isinstance(reconstruction, dict) and reconstruction.get("note"):
         out(f"    reconstruction: {reconstruction['note']}")
-    return 0 if result["status"] != "FAIL" else 1
+    return {"PASS": 0, "PASS_WITH_RECONSTRUCTION_GAP": 3}.get(
+        result["status"], 1)
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv[0] == "demo":
+    if not argv:
         return run_demo()
-    if argv[0] == "improve-demo":
+    if argv == ["demo"]:
+        return run_demo()
+    if argv == ["improve-demo"]:
         return run_improve_demo()
-    if argv[0] == "eval":
+    if argv == ["eval"]:
         return run_eval()
     if argv[0] == "verify-cycle" and len(argv) == 2:
         return run_verify_cycle(argv[1])
+    # Unknown commands and extra arguments are usage errors (exit
+    # 2), never silently ignored.
     print("usage: python3 -m evidence_runtime "
           "[demo|improve-demo|eval|verify-cycle <path>]",
           file=sys.stderr)

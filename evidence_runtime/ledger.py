@@ -14,6 +14,16 @@ process that can call gate.evaluate() can obtain signed verdicts
 legitimately and is inside the boundary; the signature stops verdict
 objects arriving from outside that path (deserialized, forged, or
 mutated), it does not stop the gate's own callers.
+
+Phase 2 (identity.py) adds the asymmetric path: a verdict carrying
+an identity signature from a registered agent key (scope
+``verdict_sign``, nonce consumed in the identity log) is accepted
+when the ledger is given the identity registry, even without the
+per-process HMAC -- that is what lets a verdict produced in another
+process be recorded and verified by third parties. An identity
+signature that is present but invalid is refused outright, never
+fallen back from. require_identity_signature=True refuses the
+HMAC-only path entirely.
 """
 from __future__ import annotations
 
@@ -29,8 +39,14 @@ _RECEIPT_KEYS = {"seq", "claim_id", "outcome", "verdict_hash",
 
 
 class ReceiptLedger:
-    def __init__(self) -> None:
+    def __init__(self, identity_registry=None,
+                 require_identity_signature: bool = False) -> None:
+        if type(require_identity_signature) is not bool:
+            raise ValueError(
+                "require_identity_signature must be a bool")
         self.receipts: list[Receipt] = []
+        self.identity_registry = identity_registry
+        self.require_identity_signature = require_identity_signature
 
     def append(self, verdict: Verdict,
                recorded_at: str | None = None) -> Receipt:
@@ -43,7 +59,26 @@ class ReceiptLedger:
         errors = verdict.validate()
         if errors:
             raise ValueError(f"refusing to record invalid verdict: {errors}")
-        if not verdict_signature_valid(verdict):
+        identity_sig = getattr(verdict, "identity_signature", None)
+        if identity_sig is not None:
+            # Present but unverifiable is refused outright: silently
+            # falling back to the HMAC would let a forged identity
+            # claim ride along unexamined.
+            if self.identity_registry is None:
+                raise ValueError(
+                    "verdict carries an identity signature but this "
+                    "ledger has no identity registry to verify it")
+            from .identity import (CTX_VERDICT,
+                                   verdict_identity_fields)
+            self.identity_registry.verify_signed_payload(
+                identity_sig, expected_context=CTX_VERDICT,
+                expected_fields=verdict_identity_fields(verdict),
+                scope="verdict_sign", consume_nonce=True)
+        elif self.require_identity_signature:
+            raise ValueError(
+                "this ledger requires an identity-signed verdict; "
+                "the per-process HMAC path is disabled here")
+        elif not verdict_signature_valid(verdict):
             raise ValueError(
                 "refusing to record a verdict without a valid gate "
                 "signature: only verdicts produced by gate.evaluate() "

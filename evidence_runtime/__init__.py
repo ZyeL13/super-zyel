@@ -8,6 +8,11 @@ from .cycle import (apply_and_record_cycle, build_cycle_artifact,
                     write_cycle_artifact)
 from .eval_runner import EvalSuiteError, TrustedEvalRunner
 from .gate import evaluate
+from .identity import (CTX_APPROVAL, CTX_VERDICT, Identity,
+                       IdentityRegistry, KeyPair, ed25519_sign,
+                       ed25519_verify, fingerprint,
+                       make_skill_approval, make_signed_payload,
+                       sign_verdict_identity)
 from .ledger import ReceiptLedger
 from .memory import AssertResult, MemoryFact, SemanticMemory
 from .planning import (ClaimStepResult, CompletionResult, Plan,
@@ -21,7 +26,8 @@ from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
 from .witness_adapter import WitnessGateAdapter, witness_check
 
 __version__ = "0.1.0"
-__all__ = ["Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError", "ClaimStepResult", "CompletionResult", "MemoryFact", "Plan",
+__all__ = ["CTX_APPROVAL", "CTX_VERDICT", "Identity",
+           "IdentityRegistry", "KeyPair", "Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError", "ClaimStepResult", "CompletionResult", "MemoryFact", "Plan",
            "PlanState", "Planner", "SemanticMemory", "Step",
            "StepState",
            "EvidenceProducer", "EvidenceRef", "MarketSnapshotProducer",
@@ -32,4 +38,6 @@ __all__ = ["Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "
            "build_cycle_artifact", "evaluate", "load_cycle_artifact",
            "verify_cycle_artifact", "write_cycle_artifact",
            "evaluate_proposal", "make_bound_eval_report", "validate_plan",
-           "make_eval_evidence", "witness_check"]
+           "make_eval_evidence", "witness_check", "ed25519_sign",
+           "ed25519_verify", "fingerprint", "make_skill_approval",
+           "make_signed_payload", "sign_verdict_identity"]

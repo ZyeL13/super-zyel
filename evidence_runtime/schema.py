@@ -162,6 +162,11 @@ class Verdict:
     # verdict the gate did not produce. Excluded from to_dict /
     # reproducibility_hash (it signs that hash).
     signature: str = ""
+    # Asymmetric identity signature (identity.py sign_verdict_identity):
+    # a signed-payload dict verifiable by third parties against the
+    # identity registry, no shared secret. Excluded from to_dict /
+    # reproducibility_hash like the HMAC above.
+    identity_signature: dict | None = None
 
     def validate(self) -> list[str]:
         errors = []
@@ -180,6 +185,9 @@ class Verdict:
             errors.append("evidence_refs must be a list of strings")
         if not isinstance(self.signature, str):
             errors.append("signature must be a string")
+        if self.identity_signature is not None and \
+                not isinstance(self.identity_signature, dict):
+            errors.append("identity_signature must be a dict or None")
         if not isinstance(self.rationale, str) or not self.rationale.strip():
             errors.append("rationale must not be empty")
         if not all(isinstance(c, Check) for c in self.checks):

@@ -21,13 +21,19 @@ committed artifacts alone:
 - receipt: the ledger record (seq/hash/verdict_hash/...);
 - approval: ``human_approved``, ``approved_by`` label, ``approved_at``.
 
-Honest limit, stated in every artifact: the approval record is an
-attestation recorded by the operator who ran apply. It is not a
-cryptographic identity proof, and nothing here can make it one --
-whoever can write the artifact can write ``human_approved: true``.
-What the artifact *does* close is the eval/verdict/receipt binding:
+Approval has two strengths. The legacy path records a boolean
+attestation by the operator who ran apply: whoever can write the
+artifact can write ``human_approved: true``, and the artifact says
+so. The phase-2 path (identity.py) carries a signed approval: an
+Ed25519 signature by a registered human identity (or a scoped
+delegate) over the proposal id + proposed content hash, with nonce
+and timestamp, verified against the identity registry at apply
+time (nonce consumed in the identity log, so replay is refused)
+and re-verifiable from the artifact plus registry afterwards.
+What either path closes is the eval/verdict/receipt binding:
 forged numbers, a swapped patch, or an invented verdict hash no
-longer verify against the committed contents.
+longer verify against the committed contents. A signature proves
+who approved what, never that the approval was correct.
 
 ``verify_cycle_artifact`` recomputes, from the artifact alone (plus
 the registry's suite pin when a registry is supplied): content
@@ -82,6 +88,12 @@ APPROVAL_NOTE = (
     "apply, not a cryptographic identity proof. This artifact proves "
     "the eval/verdict/receipt binding from committed contents; it "
     "cannot prove who approved, or the exact approval moment.")
+SIGNED_APPROVAL_NOTE = (
+    "Approval is an Ed25519 signature by a registered identity "
+    "over the proposal id + proposed content hash, verified against "
+    "the identity registry at apply time with its nonce consumed "
+    "there. It proves which key approved this exact patch; it "
+    "cannot prove the approval was correct or informed.")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOP_LEVEL_FIELDS = {"format", "version", "proposal", "eval",
@@ -109,7 +121,8 @@ def _parse_iso(value) -> datetime | None:
 def build_cycle_artifact(proposal: SkillPatchProposal, verdict: Verdict,
                          receipt: Receipt, *, approved_by: str,
                          approved_at: str | None = None,
-                         reconstruction: dict | None = None) -> dict:
+                         reconstruction: dict | None = None,
+                         signed_approval: dict | None = None) -> dict:
     """Assemble the committable record of one applied cycle."""
     if proposal.eval_report is None or proposal.eval_evidence is None:
         raise ValueError("cycle artifact needs the eval report + evidence")
@@ -143,9 +156,14 @@ def build_cycle_artifact(proposal: SkillPatchProposal, verdict: Verdict,
             "human_approved": True,
             "approved_by": approved_by,
             "approved_at": approved_at or now_iso(),
-            "note": APPROVAL_NOTE,
+            "note": SIGNED_APPROVAL_NOTE if signed_approval
+                    else APPROVAL_NOTE,
         },
     }
+    if signed_approval is not None:
+        artifact["approval"]["signed_approval"] = signed_approval
+        artifact["approval"]["approver_fingerprint"] = \
+            signed_approval.get("fingerprint")
     if reconstruction is not None:
         artifact["reconstruction"] = reconstruction
     return artifact
@@ -189,12 +207,14 @@ def write_cycle_artifact(registry: SkillRegistry,
                          receipt: Receipt, *, base_content: str,
                          approved_by: str,
                          approved_at: str | None = None,
-                         reconstruction: dict | None = None) -> Path:
+                         reconstruction: dict | None = None,
+                         signed_approval: dict | None = None) -> Path:
     """Write skills/cycles/<proposal-id>.json next to the registry."""
     path = _artifact_target(registry, proposal.id)
     artifact = build_cycle_artifact(
         proposal, verdict, receipt, approved_by=approved_by,
-        approved_at=approved_at, reconstruction=reconstruction)
+        approved_at=approved_at, reconstruction=reconstruction,
+        signed_approval=signed_approval)
     artifact["proposal"]["base_content"] = base_content
     _atomic_write(path, (json.dumps(artifact, indent=2,
                                      ensure_ascii=False) + "\n").encode())
@@ -208,6 +228,8 @@ def apply_and_record_cycle(registry: SkillRegistry,
                            approved_by: str = "operator",
                            approved_at: str | None = None,
                            recorded_at: str | None = None,
+                           signed_approval: dict | None = None,
+                           identity_registry=None,
                            ) -> tuple[Receipt, Path]:
     """Apply an approved proposal and emit its cycle artifact.
 
@@ -224,6 +246,29 @@ def apply_and_record_cycle(registry: SkillRegistry,
     entry = registry.get(proposal.skill_name)
     if entry is None:
         raise ValueError(f"unknown skill: {proposal.skill_name}")
+    if signed_approval is not None:
+        # Phase-2 strong path: verify the signature, scope, expiry,
+        # revocation, and nonce freshness BEFORE apply; the nonce is
+        # consumed only after apply succeeds (below), so a failed
+        # apply does not burn the approval. A verified signed
+        # approval replaces the boolean attestation.
+        if identity_registry is None:
+            raise ValueError(
+                "signed_approval needs an identity_registry to "
+                "verify against")
+        from .identity import CTX_APPROVAL
+        identity_registry.verify_signed_payload(
+            signed_approval, expected_context=CTX_APPROVAL,
+            expected_fields={
+                "proposal_id": proposal.id,
+                "proposed_sha256": sha256_hex(
+                    proposal.proposed_content)},
+            scope="skill_apply")
+        human_approved = True
+        if approved_by == "operator":
+            approved_by = signed_approval["identity_id"]
+        if approved_at is None:
+            approved_at = signed_approval["timestamp"]
     # --- pre-validate everything artifact emission needs ---
     _artifact_target(registry, proposal.id)
     if not isinstance(approved_by, str) or not approved_by.strip():
@@ -248,10 +293,19 @@ def apply_and_record_cycle(registry: SkillRegistry,
                              human_approved=human_approved,
                              recorded_at=recorded_at)
     try:
+        if signed_approval is not None:
+            from .identity import CTX_APPROVAL
+            identity_registry.verify_signed_payload(
+                signed_approval, expected_context=CTX_APPROVAL,
+                expected_fields={
+                    "proposal_id": proposal.id,
+                    "proposed_sha256": sha256_hex(
+                        proposal.proposed_content)},
+                scope="skill_apply", consume_nonce=True)
         path = write_cycle_artifact(
             registry, proposal, verdict, receipt,
             base_content=base_content, approved_by=approved_by,
-            approved_at=approved_at)
+            approved_at=approved_at, signed_approval=signed_approval)
     except BaseException:
         receipts = getattr(ledger, "receipts", None)
         if receipts is not None:
@@ -274,7 +328,7 @@ def _check(name: str, ok: bool, detail: str) -> dict:
 
 
 def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
-                          ) -> dict:
+                          identity_registry=None) -> dict:
     """Recompute a cycle artifact from its committed contents.
 
     Returns {"status": PASS | PASS_WITH_RECONSTRUCTION_GAP | FAIL,
@@ -490,14 +544,56 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
         f"!= committed verdict hash {verdict_hash[:16]}...; the "
         f"receipt does not verifiably commit to this verdict"))
 
-    # --- approval attestation (recorded, not cryptographic) ---
+    # --- approval: attestation, or signed when present ---
+    signed_approval = approval.get("signed_approval")
     checks.append(_check(
         "approval:recorded",
         approval.get("human_approved") is True
         and isinstance(approval.get("approved_by"), str)
         and bool(approval["approved_by"].strip()),
+        "human approval signed by a registered identity "
+        "(see approval:signature)"
+        if signed_approval is not None else
         "human approval attested by the operator (attestation, "
         "not identity proof)"))
+    if signed_approval is not None:
+        from .identity import CTX_APPROVAL
+        binding_ok = isinstance(signed_approval, dict) and \
+            signed_approval.get("context") == CTX_APPROVAL and \
+            signed_approval.get("fields") == {
+                "proposal_id": prop.get("id"),
+                "proposed_sha256": prop.get("proposed_sha256")} and \
+            approval.get("approver_fingerprint") == \
+            signed_approval.get("fingerprint")
+        if not binding_ok:
+            checks.append(_check(
+                "approval:signature", False,
+                "signed approval does not commit to this proposal "
+                "id + proposed content hash"))
+        elif identity_registry is None:
+            checks.append(_check(
+                "approval:signature", True,
+                "signed approval commits to this proposal; "
+                "cryptographic verification needs the identity "
+                "registry (not supplied)"))
+        else:
+            try:
+                identity_registry.verify_signed_payload(
+                    signed_approval, expected_context=CTX_APPROVAL,
+                    expected_fields={
+                        "proposal_id": prop.get("id"),
+                        "proposed_sha256": prop.get("proposed_sha256")},
+                    scope="skill_apply", historical=True,
+                    recorded_nonce_ok=True)
+                checks.append(_check(
+                    "approval:signature", True,
+                    "approval signature verifies against the "
+                    "identity registry; nonce recorded there for "
+                    "this exact payload"))
+            except ValueError as exc:
+                checks.append(_check(
+                    "approval:signature", False,
+                    f"approval signature does not verify: {exc}"))
 
     # --- timestamps: shape only, never provenance ---
     reconstruction = artifact.get("reconstruction")

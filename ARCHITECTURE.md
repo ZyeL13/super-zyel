@@ -134,10 +134,11 @@ outward from this layer, never instead of it.
 Honest limits of this layer: schema validation proves evidence is
 well-formed and self-consistent, not that the producer told the truth
 (a fabricated but well-formed test report still passes; authenticity
-needs trusted producers, like the eval runner, per kind). The verdict
-signing key is per-process, so verdicts cannot be recorded by a
-different process than the one that produced them. Code that can call
-the gate in-process is inside the trust boundary by definition.
+needs trusted producers, like the eval runner, per kind). The HMAC
+verdict signing key is per-process; phase-2 identity signatures are
+the cross-process, third-party-verifiable path, and a ledger can
+require them. Code that can call the gate in-process is inside the
+trust boundary by definition.
 
 ## The experiment that matters
 
@@ -159,7 +160,7 @@ with a self-improvement loop — no more, and no less.
 ## Roadmap: from evidence runtime to verifiable autonomous system
 
 Agreed 2026-12-30 after cross-checking the phase model against the
-current state. The system is at the boundary of phase 1 and 2.
+current state. Phases 1 and 2 are present in embryo; phase 3 is next.
 Blockchain enters late, as a notary, never as the database: memory,
 evidence, computation, and the model stay off-chain; only identity,
 hashes, permissions, and settlement ever go on-chain. The full memory
@@ -171,12 +172,19 @@ Original data stays off-chain, encrypted, access-controlled.
    multi-step plan split into per-step claims with dependency
    tracking, execution state, and outcome evaluation. A step
    without evidence cannot count as done.
-2. **Cryptographic identity.** Human approval signatures and agent
-   verdict signatures replace boolean attestation. Identity needs a
-   full lifecycle, not just a wallet: key rotation, revocation,
-   delegation scope, expiry, replay protection, and recovery when a
-   key is lost or compromised. A signature proves who approved what;
-   it never proves the approval was correct or informed.
+2. **Cryptographic identity** (present, embryo). Ed25519 identity
+   registry (pure-Python RFC 8032, stdlib-only; explicitly not
+   side-channel resistant) with self-signed registration, rotation
+   (old signatures verify historically, new approvals from a
+   rotated-out key are refused), revocation by self or designated
+   recovery identity, expiry, nonce+timestamp+domain-separator
+   replay protection, and scoped, expiring, non-escalating
+   delegation. Signed skill-apply approval and identity-signed
+   verdicts are wired into the cycle artifact and the ledger; the
+   boolean approval path remains as labelled legacy attestation.
+   A signature proves who approved what; it never proves the
+   approval was correct or informed. Key custody is the operator's
+   problem: mode-0600 key files, no hardware keys.
 3. **Verifiable ledger.** Hash-chained receipts plus external
    checkpoints and proof bundles, so a third party can audit history
    without trusting our server. A hash anchored anywhere does not by

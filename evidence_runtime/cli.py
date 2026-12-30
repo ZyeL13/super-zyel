@@ -6,6 +6,7 @@
     python3 -m evidence_runtime eval          # registered suites
     python3 -m evidence_runtime memory-demo   # semantic memory loop
     python3 -m evidence_runtime plan-demo     # plan-as-claims loop
+    python3 -m evidence_runtime identity-demo # cryptographic identity loop
     python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
@@ -18,12 +19,15 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .adapters import BudgetPolicyEnforcer, StaticEvidenceProducer
 from .cycle import (apply_and_record_cycle, load_cycle_artifact,
                     verify_cycle_artifact)
 from .gate import evaluate
+from .identity import (CTX_APPROVAL, IdentityRegistry, KeyPair,
+                       make_skill_approval, sign_verdict_identity)
 from .ledger import ReceiptLedger
 from .memory import SemanticMemory
 from .planning import Planner
@@ -454,6 +458,160 @@ def run_plan_demo(out=print) -> int:
         return 0 if ok else 1
 
 
+
+def run_identity_demo(out=print) -> int:
+    """Cryptographic identity on scratch state: human + agent keys
+    registered, scoped delegation, a signed approval applying a
+    skill patch (nonce consumed, replay refused), expired
+    delegation and revoked key refused, rotation retiring the old
+    key for new approvals while its old signatures still verify
+    historically. Private keys never leave memory here; on disk
+    they are mode-0600 files, symlink-refused."""
+    now = datetime.now(timezone.utc)
+    def ts(**kw):
+        return (now + timedelta(**kw)).isoformat()
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = _demo_registry(Path(tmp) / "skills")
+        entry = registry.get("demo-claims")
+        runner = TrustedEvalRunner(registry)
+        identities = IdentityRegistry(Path(tmp) / "identities.jsonl")
+        human, agent = KeyPair.generate(), KeyPair.generate()
+        identities.register("zyel", human, role="human",
+                            scopes=["skill_apply", "verdict_sign"],
+                            timestamp=ts())
+        identities.register("agent-1", agent, role="agent",
+                            scopes=["verdict_sign"], timestamp=ts())
+        identities.delegate(
+            "del-1", "zyel", human, "agent-1", ["skill_apply"],
+            expires_at=ts(hours=1), max_uses=1, timestamp=ts())
+        out(f"[1] registered zyel (human, fp "
+            f"{human.fingerprint[:16]}...) + agent-1 (fp "
+            f"{agent.fingerprint[:16]}...); delegation del-1: "
+            f"skill_apply, max 1 use, expires in 1h")
+
+        proposal = SkillPatchProposal(
+            id="IMP-ID-001", skill_name=entry.name,
+            base_version=entry.version, base_sha256=entry.sha256,
+            proposed_content=_DEMO_PROPOSED,
+            rationale="signed approval demo", created_at=T0)
+        runner.evaluate_proposal(
+            proposal, evidence_id="eval:IMP-ID-001", captured_at=T0)
+        verdict = evaluate_proposal(registry, proposal, decided_at=T0)
+        assert verdict.outcome is Outcome.ACCEPTED
+
+        # Agent signs the verdict; a ledger that requires identity
+        # signatures records it without any shared secret.
+        sign_verdict_identity(verdict, agent, "agent-1",
+                              timestamp=ts())
+        id_ledger = ReceiptLedger(
+            identity_registry=identities,
+            require_identity_signature=True)
+        receipt = id_ledger.append(verdict)
+        out(f"[2] agent-signed verdict recorded in identity ledger "
+            f"(receipt {receipt.hash[:16]}...); no HMAC involved")
+
+        # Delegated signed approval applies the patch.
+        approval = make_skill_approval(
+            agent, "agent-1", proposal.id,
+            sha256_hex(proposal.proposed_content), timestamp=ts())
+        ledger = ReceiptLedger()
+        receipt, artifact_path = apply_and_record_cycle(
+            registry, proposal, verdict, ledger,
+            signed_approval=approval, identity_registry=identities)
+        result = verify_cycle_artifact(
+            load_cycle_artifact(artifact_path), registry,
+            identity_registry=identities)
+        out(f"[3] delegated signed approval applied {entry.name} "
+            f"v{registry.get(entry.name).version}; artifact "
+            f"{result['status']} (signature + recorded nonce "
+            f"re-verified)")
+        assert result["status"] == "PASS"
+
+        # Replay of the same approval: nonce consumed, delegation
+        # exhausted. Refused either way.
+        try:
+            identities.verify_signed_payload(
+                approval, expected_context=CTX_APPROVAL,
+                scope="skill_apply", consume_nonce=True)
+            out("    ERROR: replayed approval was accepted")
+            return 1
+        except ValueError as exc:
+            out(f"[4] replayed approval refused: {exc}")
+
+        # Expired delegation cannot authorize, even with a valid
+        # signature from the delegate key.
+        identities.delegate(
+            "del-short", "zyel", human, "agent-1", ["skill_apply"],
+            expires_at=ts(seconds=60), timestamp=ts())
+        late = make_skill_approval(
+            agent, "agent-1", "IMP-ID-002", "a" * 64, timestamp=ts())
+        try:
+            identities.verify_signed_payload(
+                late, expected_context=CTX_APPROVAL,
+                scope="skill_apply", now=ts(seconds=120),
+                window_seconds=3600)
+            out("    ERROR: expired delegation authorized")
+            return 1
+        except ValueError as exc:
+            out(f"[5] expired delegation refused: {exc}")
+
+        # Revoked key: signatures rejected outright.
+        rogue = KeyPair.generate()
+        identities.register("agent-2", rogue, role="agent",
+                            scopes=["skill_apply"], timestamp=ts())
+        identities.revoke("agent-2", rogue, reason="key compromised",
+                          timestamp=ts(seconds=1))
+        bad = make_skill_approval(
+            rogue, "agent-2", "IMP-ID-003", "b" * 64,
+            timestamp=ts(seconds=2))
+        try:
+            identities.verify_signed_payload(
+                bad, expected_context=CTX_APPROVAL,
+                scope="skill_apply", now=ts(seconds=2))
+            out("    ERROR: revoked key approval was accepted")
+            return 1
+        except ValueError as exc:
+            out(f"[6] revoked key refused: {exc}")
+
+        # Rotation: old key retired for new approvals, its earlier
+        # signatures still verify historically, new key works.
+        old_approval = make_skill_approval(
+            human, "zyel", "IMP-ID-004", "c" * 64,
+            timestamp=ts(seconds=3))
+        new_human = KeyPair.generate()
+        identities.rotate("zyel", human, new_human,
+                          timestamp=ts(seconds=4))
+        stale = make_skill_approval(
+            human, "zyel", "IMP-ID-005", "d" * 64,
+            timestamp=ts(seconds=5))
+        try:
+            identities.verify_signed_payload(
+                stale, expected_context=CTX_APPROVAL,
+                scope="skill_apply", now=ts(seconds=5))
+            out("    ERROR: rotated-out key approval was accepted")
+            return 1
+        except ValueError as exc:
+            out(f"[7] rotated-out key refused for new approval: {exc}")
+        identities.verify_signed_payload(
+            old_approval, expected_context=CTX_APPROVAL,
+            scope="skill_apply", historical=True)
+        fresh = make_skill_approval(
+            new_human, "zyel", "IMP-ID-006", "e" * 64,
+            timestamp=ts(seconds=5))
+        identities.verify_signed_payload(
+            fresh, expected_context=CTX_APPROVAL,
+            scope="skill_apply", now=ts(seconds=5),
+            consume_nonce=True)
+        anchor = identities.anchor()
+        reloaded = IdentityRegistry(Path(tmp) / "identities.jsonl")
+        ok = (identities.verify_chain(anchor=anchor)
+              and reloaded.verify_chain(anchor=anchor))
+        out(f"[8] pre-rotation signature verifies historically; "
+            f"new key approval accepted; identity log chain "
+            f"valid: {ok} (anchor length={anchor[0]})")
+        return 0 if ok else 1
+
+
 def run_verify_cycle(path: str, out=print) -> int:
     """Recompute a committed cycle artifact (skills/cycles/*.json).
 
@@ -494,12 +652,14 @@ def main(argv: list[str] | None = None) -> int:
         return run_memory_demo()
     if argv == ["plan-demo"]:
         return run_plan_demo()
+    if argv == ["identity-demo"]:
+        return run_identity_demo()
     if argv[0] == "verify-cycle" and len(argv) == 2:
         return run_verify_cycle(argv[1])
     # Unknown commands and extra arguments are usage errors (exit
     # 2), never silently ignored.
     print("usage: python3 -m evidence_runtime "
-          "[demo|improve-demo|eval|memory-demo|plan-demo|verify-cycle <path>]",
+          "[demo|improve-demo|eval|memory-demo|plan-demo|identity-demo|verify-cycle <path>]",
           file=sys.stderr)
     return 2
 

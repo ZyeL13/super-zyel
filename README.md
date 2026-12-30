@@ -29,8 +29,10 @@ python3 -m evidence_runtime eval          # jalanin eval suite skill
 python3 -m evidence_runtime memory-demo   # demo memori semantik
 python3 -m evidence_runtime plan-demo     # demo plan-as-claims
 python3 -m evidence_runtime identity-demo # demo identitas kriptografis
+python3 -m evidence_runtime checkpoint-demo # demo checkpoint + proof bundle
+python3 -m evidence_runtime verify-bundle <bundle.json> # verifikasi bundle mandiri
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
-python3 -m pytest                         # 304 tes
+python3 -m pytest                         # 334 tes
 ```
 
 Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
@@ -95,3 +97,14 @@ Peta lengkapnya, termasuk komponen mana yang sudah ada, mana yang baru embrio, d
 ## Lisensi
 
 MIT. Pakai, fork, oprek, silakan. Cuma satu permintaan: kalau agent lo ngaku beres, minta buktinya.
+
+
+## Terus riwayatnya bisa diaudit orang lain nggak?
+
+Bisa, itu fase 3: **verifiable ledger**. Semua store di runtime ini (receipt, memori, plan, identitas) adalah log append-only yang dirantai hash. Checkpoint adalah pernyataan bertanda tangan yang mengunci head semua store sekaligus: panjangnya, hash terakhirnya, dan Merkle root-nya. Checkpoint-nya sendiri juga dirantai, jadi nggak bisa ada checkpoint sisipan diam-diam.
+
+Dari checkpoint itu bisa diekspor **proof bundle**: isinya checkpoint plus record lengkapnya, atau bukti Merkle buat record tertentu saja. Siapa pun bisa verifikasi bundle itu sendiri pakai `verify-bundle`, tanpa server kita, tanpa percaya kita. Record diedit, store dipotong, checkpoint lama diputar ulang sebagai yang terbaru, tanda tangan dipalsukan, semuanya FAIL. Kalau verifier sudah pegang checkpoint sebelumnya, store yang dipotong atau ditulis ulang belakangan juga ketahuan, karena head lama harus tetap jadi prefix persis.
+
+Batas jujurnya: checkpoint membuktikan konsistensi dengan head yang dikunci, bukan kebenaran isinya. Dan selama checkpoint belum dipublikasikan ke luar (itu fase 4, anchoring), operator masih bisa menyembunyikan atau mengganti checkpoint secara keseluruhan. Yang bisa ditangkap verifier adalah inkonsistensi terhadap checkpoint atau fingerprint yang sudah dia percaya. Checkpoint tanpa tanda tangan juga ada, tapi dilabeli lebih lemah apa adanya, nggak pernah menyamar jadi yang bertanda tangan.
+
+Satu keputusan yang dikunci: ledger tetap **chain-agnostic**. Hash checkpoint adalah nilai persis yang nanti dipublikasikan anchoring provider (rencananya Solana), tapi nggak ada kode blockchain di repo ini. Kalau provider-nya ganti, cognitive core dan trust engine nggak ikut bergerak.

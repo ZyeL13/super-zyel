@@ -3,6 +3,11 @@ fail-closed gate, and leave a hash-chained receipt. No LLM verdicts."""
 from .adapters import (BudgetPolicyEnforcer, EvidenceProducer,
                        MarketSnapshotProducer, PolicyEnforcer,
                        StaticEvidenceProducer)
+from .checkpoint import (AnchorProvider, LocalFileAnchorProvider,
+                         build_bundle, checkpoint_workspace,
+                         collect_workspace_stores, create_checkpoint,
+                         export_bundle, inclusion_proof, load_bundle,
+                         merkle_root, verify_bundle, verify_inclusion)
 from .cycle import (apply_and_record_cycle, build_cycle_artifact,
                     load_cycle_artifact, verify_cycle_artifact,
                     write_cycle_artifact)
@@ -26,7 +31,12 @@ from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
 from .witness_adapter import WitnessGateAdapter, witness_check
 
 __version__ = "0.1.0"
-__all__ = ["CTX_APPROVAL", "CTX_VERDICT", "Identity",
+__all__ = ["CTX_APPROVAL", "CTX_VERDICT", "AnchorProvider", "Identity",
+           "LocalFileAnchorProvider", "build_bundle",
+           "checkpoint_workspace", "collect_workspace_stores",
+           "create_checkpoint", "export_bundle", "inclusion_proof",
+           "load_bundle", "merkle_root", "verify_bundle",
+           "verify_inclusion",
            "IdentityRegistry", "KeyPair", "Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError", "ClaimStepResult", "CompletionResult", "MemoryFact", "Plan",
            "PlanState", "Planner", "SemanticMemory", "Step",
            "StepState",

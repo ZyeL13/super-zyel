@@ -160,7 +160,8 @@ with a self-improvement loop — no more, and no less.
 ## Roadmap: from evidence runtime to verifiable autonomous system
 
 Agreed 2026-12-30 after cross-checking the phase model against the
-current state. Phases 1 and 2 are present in embryo; phase 3 is next.
+current state. Phases 1, 2, and 3 are present in embryo; phase 4
+(anchoring) is next and deliberately not started.
 Blockchain enters late, as a notary, never as the database: memory,
 evidence, computation, and the model stay off-chain; only identity,
 hashes, permissions, and settlement ever go on-chain. The full memory
@@ -185,10 +186,20 @@ Original data stays off-chain, encrypted, access-controlled.
    A signature proves who approved what; it never proves the
    approval was correct or informed. Key custody is the operator's
    problem: mode-0600 key files, no hardware keys.
-3. **Verifiable ledger.** Hash-chained receipts plus external
-   checkpoints and proof bundles, so a third party can audit history
-   without trusting our server. A hash anchored anywhere does not by
-   itself prove the ledger is complete.
+3. **Verifiable ledger** (present, embryo). Signed checkpoints commit
+   to every store's (length, head hash, Merkle root) and are
+   themselves hash-chained; proof bundles (full records, or Merkle
+   inclusion proofs plus a prefix-consistency proof) verify
+   independently from the bundle alone -- tamper, truncation,
+   prefix rewrite, forged signature, and checkpoint replay all
+   FAIL against a trusted previous checkpoint/fingerprint. A hash
+   anchored anywhere does not by itself prove the ledger is
+   complete, and without external publication an operator can
+   still withhold or wholesale-replace a checkpoint; that is
+   exactly what phase 4 closes. The checkpoint hash is the exact
+   value an anchoring provider would publish; `AnchorProvider`
+   is the interface, only a local-file provider exists, and no
+   blockchain code lives in the repo.
 4. **Solana anchoring.** Periodic anchoring of ledger/memory/cycle
    hashes, receipt verification, external timestamps, recovery.
    Solana is the first anchoring provider because it is cheap, fast,

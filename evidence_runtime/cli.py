@@ -7,6 +7,8 @@
     python3 -m evidence_runtime memory-demo   # semantic memory loop
     python3 -m evidence_runtime plan-demo     # plan-as-claims loop
     python3 -m evidence_runtime identity-demo # cryptographic identity loop
+    python3 -m evidence_runtime checkpoint-demo # verifiable ledger loop
+    python3 -m evidence_runtime verify-bundle <bundle.json>
     python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
@@ -23,6 +25,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .adapters import BudgetPolicyEnforcer, StaticEvidenceProducer
+from .checkpoint import (build_bundle, create_checkpoint, export_bundle,
+                         load_bundle, verify_bundle)
 from .cycle import (apply_and_record_cycle, load_cycle_artifact,
                     verify_cycle_artifact)
 from .gate import evaluate
@@ -31,8 +35,8 @@ from .identity import (CTX_APPROVAL, IdentityRegistry, KeyPair,
 from .ledger import ReceiptLedger
 from .memory import SemanticMemory
 from .planning import Planner
-from .schema import (Action, Claim, Dispute, EvidenceRef, Outcome,
-                     sha256_hex)
+from .schema import (GENESIS, Action, Claim, Dispute, EvidenceRef,
+                     Outcome, canonical, sha256_hex)
 from .eval_runner import TrustedEvalRunner
 from .self_improve import (SkillPatchProposal, SkillRegistry,
                            apply_proposal, evaluate_proposal)
@@ -612,6 +616,115 @@ def run_identity_demo(out=print) -> int:
         return 0 if ok else 1
 
 
+def _demo_records(store: str, notes: list[str]) -> list[dict]:
+    records, prev = [], GENESIS
+    for i, note in enumerate(notes, start=1):
+        rec = {"seq": i, "store": store, "note": note,
+               "recorded_at": T0, "prev_hash": prev}
+        rec["hash"] = sha256_hex(canonical(rec))
+        records.append(rec)
+        prev = rec["hash"]
+    return records
+
+
+def run_checkpoint_demo(out=print) -> int:
+    """Verifiable ledger on scratch state: signed checkpoint over
+    two stores, proof bundle verified independently (bundle only),
+    tamper and truncation FAIL, append + next checkpoint proves
+    consistency. No blockchain: the checkpoint hash is the value a
+    future anchoring provider would publish."""
+    import copy
+    with tempfile.TemporaryDirectory() as tmp:
+        identities = IdentityRegistry(Path(tmp) / "identities.jsonl")
+        operator = KeyPair.generate()
+        now = datetime.now(timezone.utc).isoformat()
+        identities.register("operator", operator, role="human",
+                            scopes=["checkpoint_sign"], timestamp=now)
+        stores = {
+            "receipts": _demo_records(
+                "receipts", ["claim A accepted", "claim B accepted",
+                             "claim C needs evidence"]),
+            "memory": _demo_records(
+                "memory", ["version=0.1.1 asserted",
+                           "version contested"]),
+        }
+        cp1 = create_checkpoint(
+            stores, seq=1, signer_keypair=operator,
+            signer_id="operator", identity_registry=identities,
+            created_at=now)
+        bundle = build_bundle(cp1, stores,
+                              proof_indices={"memory": [0]})
+        path = export_bundle(bundle, Path(tmp) / "bundle.json")
+        result = verify_bundle(
+            load_bundle(path),
+            expected_fingerprint=operator.fingerprint,
+            require_signed=True)
+        out(f"[1] signed checkpoint seq 1 over "
+            f"{sorted(stores)} (hash {cp1['hash'][:16]}...); "
+            f"independent bundle verify: {result['status']}")
+        assert result["status"] == "PASS"
+
+        tampered = copy.deepcopy(bundle)
+        tampered["stores"]["receipts"]["records"][0]["note"] = "edited"
+        result = verify_bundle(tampered, require_signed=True)
+        out(f"[2] tampered record in bundle: {result['status']} "
+            f"(chain no longer recomputes)")
+        assert result["status"] == "FAIL"
+
+        truncated = copy.deepcopy(stores)
+        truncated["receipts"] = truncated["receipts"][:1]
+        bad_bundle = build_bundle(
+            create_checkpoint(truncated, seq=2, prev_checkpoint=cp1,
+                              signer_keypair=operator,
+                              signer_id="operator",
+                              identity_registry=identities,
+                              created_at=now),
+            truncated, previous_checkpoint=cp1)
+        result = verify_bundle(bad_bundle, previous_checkpoint=cp1,
+                               require_signed=True)
+        out(f"[3] truncated store re-checkpointed: {result['status']} "
+            f"(monotonic/prefix checks vs checkpoint 1)")
+        assert result["status"] == "FAIL"
+
+        grown = copy.deepcopy(stores)
+        grown["receipts"] = _demo_records(
+            "receipts", ["claim A accepted", "claim B accepted",
+                         "claim C needs evidence",
+                         "claim D accepted"])
+        cp2 = create_checkpoint(
+            grown, seq=2, prev_checkpoint=cp1,
+            signer_keypair=operator, signer_id="operator",
+            identity_registry=identities, created_at=now)
+        bundle2 = build_bundle(cp2, grown, previous_checkpoint=cp1,
+                               proof_indices={"receipts": [3],
+                                              "memory": [1]})
+        result = verify_bundle(
+            bundle2, expected_fingerprint=operator.fingerprint,
+            previous_checkpoint=cp1, require_signed=True)
+        out(f"[4] append + checkpoint seq 2: consistency "
+            f"{result['status']} (prefix retained, inclusion proofs "
+            f"verify); anchor value for phase 4: {cp2['hash'][:16]}...")
+        assert result["status"] == "PASS"
+    return 0
+
+
+def run_verify_bundle(path: str, out=print) -> int:
+    """Verify a proof bundle from the bundle alone. Exit 0 PASS,
+    1 FAIL. Unsigned bundles PASS only as the weaker statement
+    they are, and are labelled as such."""
+    try:
+        bundle = load_bundle(path)
+    except (OSError, ValueError) as exc:
+        out(f"verify-bundle {path}: FAIL (unreadable: {exc})")
+        return 1
+    result = verify_bundle(bundle)
+    out(f"verify-bundle: {result['status']}"
+        + ("" if result["signed"] else " (UNSIGNED, weaker)"))
+    for c in result["checks"]:
+        out(f"    {c['status'].upper():4} {c['name']}: {c['detail']}")
+    return 0 if result["status"] == "PASS" else 1
+
+
 def run_verify_cycle(path: str, out=print) -> int:
     """Recompute a committed cycle artifact (skills/cycles/*.json).
 
@@ -654,12 +767,16 @@ def main(argv: list[str] | None = None) -> int:
         return run_plan_demo()
     if argv == ["identity-demo"]:
         return run_identity_demo()
+    if argv == ["checkpoint-demo"]:
+        return run_checkpoint_demo()
+    if argv[0] == "verify-bundle" and len(argv) == 2:
+        return run_verify_bundle(argv[1])
     if argv[0] == "verify-cycle" and len(argv) == 2:
         return run_verify_cycle(argv[1])
     # Unknown commands and extra arguments are usage errors (exit
     # 2), never silently ignored.
     print("usage: python3 -m evidence_runtime "
-          "[demo|improve-demo|eval|memory-demo|plan-demo|identity-demo|verify-cycle <path>]",
+          "[demo|improve-demo|eval|memory-demo|plan-demo|identity-demo|checkpoint-demo|verify-cycle <path>|verify-bundle <path>]",
           file=sys.stderr)
     return 2
 

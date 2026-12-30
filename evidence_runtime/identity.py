@@ -325,7 +325,7 @@ class KeyPair:
 
 KNOWN_SCOPES = frozenset({
     "skill_apply", "plan_claim", "fact_assert", "verdict_sign",
-    "identity_admin",
+    "identity_admin", "checkpoint_sign",
 })
 ROLES = frozenset({"human", "agent"})
 MAX_EVENTS = 10_000

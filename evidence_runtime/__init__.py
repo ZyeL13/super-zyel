@@ -9,6 +9,7 @@ from .cycle import (apply_and_record_cycle, build_cycle_artifact,
 from .eval_runner import EvalSuiteError, TrustedEvalRunner
 from .gate import evaluate
 from .ledger import ReceiptLedger
+from .memory import AssertResult, MemoryFact, SemanticMemory
 from .schema import (Action, Check, Claim, Dispute, EvidenceRef, Objection,
                      Outcome, Receipt, Verdict)
 from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
@@ -17,7 +18,7 @@ from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
 from .witness_adapter import WitnessGateAdapter, witness_check
 
 __version__ = "0.1.0"
-__all__ = ["Action", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError",
+__all__ = ["Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError", "MemoryFact", "SemanticMemory",
            "EvidenceProducer", "EvidenceRef", "MarketSnapshotProducer",
            "Objection", "Outcome", "PolicyEnforcer", "Receipt",
            "ReceiptLedger", "SkillEntry", "SkillPatchProposal",

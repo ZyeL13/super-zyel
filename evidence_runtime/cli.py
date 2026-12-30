@@ -4,6 +4,7 @@
     python3 -m evidence_runtime demo          # same
     python3 -m evidence_runtime improve-demo  # skill patch loop
     python3 -m evidence_runtime eval          # registered suites
+    python3 -m evidence_runtime memory-demo   # semantic memory loop
     python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
@@ -23,7 +24,9 @@ from .cycle import (apply_and_record_cycle, load_cycle_artifact,
                     verify_cycle_artifact)
 from .gate import evaluate
 from .ledger import ReceiptLedger
-from .schema import Action, Claim, Dispute, Outcome, sha256_hex
+from .memory import SemanticMemory
+from .schema import (Action, Claim, Dispute, EvidenceRef, Outcome,
+                     sha256_hex)
 from .eval_runner import TrustedEvalRunner
 from .self_improve import (SkillPatchProposal, SkillRegistry,
                            apply_proposal, evaluate_proposal)
@@ -256,6 +259,103 @@ def run_eval(out=print) -> int:
     return rc
 
 
+def run_memory_demo(out=print) -> int:
+    """Semantic memory on a self-contained scratch store: a fact
+    with evidence is trusted, a fact without is unverified, a
+    contradicting fact makes both contested (trusted query returns
+    neither), and an evidence-backed supersede resolves it. Query
+    results always carry provenance; there is no bare-value view."""
+    commit = b"9f2c4a1b8e7d6c5a4b3a291807f6e5d4c3b2a190"
+    report = b'{"passed": 164, "failed": 0, "total": 164}'
+
+    def evidence(eid: str, kind: str, blob: bytes):
+        return EvidenceRef.from_bytes(
+            id=eid, kind=kind, source="github:ZyeL13/super-zyel",
+            data=blob, captured_at=T0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store_path = Path(tmp) / "memory.jsonl"
+        memory = SemanticMemory(store_path)
+
+        # 1) Fact with evidence -> gate ACCEPTED -> trusted.
+        r1 = memory.assert_fact(
+            "evidence-first-claims", "version", "0.1.1",
+            source="builder-agent", asserted_at=T0,
+            evidence=[evidence("gh:commit", "commit", commit),
+                      evidence("gh:tests", "test_report", report)],
+            evidence_data={"gh:commit": commit, "gh:tests": report})
+        out(f"[1] assert version=0.1.1 with evidence: "
+            f"{r1.outcome.value} -> {r1.status} "
+            f"(confidence {r1.fact.confidence}, "
+            f"source {r1.fact.source}, "
+            f"receipt {r1.fact.receipt_hash[:16]}...)")
+        assert r1.status == "trusted"
+
+        # 2) Same shape, no evidence -> NEEDS_EVIDENCE, unverified,
+        #    never returned by the trusted-only default query.
+        r2 = memory.assert_fact(
+            "evidence-first-claims", "version", "9.9.9",
+            source="rumour-agent", asserted_at=T0)
+        trusted = memory.query("evidence-first-claims", "version")
+        out(f"[2] assert version=9.9.9 without evidence: "
+            f"{r2.outcome.value} -> {r2.status}; trusted query "
+            f"still returns {[f.value for f in trusted]}")
+        assert r2.status == "unverified"
+        assert [f.value for f in trusted] == ["0.1.1"]
+
+        # 3) Contradicting fact WITH evidence -> both contested;
+        #    trusted query returns neither (no silent overwrite).
+        r3 = memory.assert_fact(
+            "evidence-first-claims", "version", "0.2.0",
+            source="other-agent", asserted_at=T0,
+            evidence=[evidence("gh:commit2", "commit", commit)],
+            evidence_data={"gh:commit2": commit})
+        trusted = memory.query("evidence-first-claims", "version")
+        contested = memory.query("evidence-first-claims", "version",
+                                 include_contested=True)
+        out(f"[3] contradicting version=0.2.0 with evidence: "
+            f"{r3.outcome.value} -> contested "
+            f"{sorted(f.value for f in contested)}; trusted query "
+            f"returns {[f.value for f in trusted]}")
+        assert r3.status == "contested" and trusted == []
+
+        # 4) Supersede the contradicting fact, with evidence and a
+        #    reason -> resolved; superseded fact stays in store.
+        r4 = memory.assert_fact(
+            "evidence-first-claims", "version", "0.1.1",
+            source="builder-agent", asserted_at=T0,
+            supersedes=r3.fact.id,
+            reason="0.2.0 was asserted against the wrong release",
+            evidence=[evidence("gh:commit3", "commit", commit),
+                      evidence("gh:tests3", "test_report", report)],
+            evidence_data={"gh:commit3": commit, "gh:tests3": report})
+        trusted = memory.query("evidence-first-claims", "version")
+        history = memory.query("evidence-first-claims", "version",
+                               include_superseded=True)
+        out(f"[4] supersede {r3.fact.id} with evidence+reason: "
+            f"{r4.outcome.value}; trusted query returns "
+            f"{[(f.value, f.status, f.confidence) for f in trusted]}")
+        for f in trusted:
+            out(f"    provenance: source={f.source} "
+                f"evidence={[e['kind'] for e in f.evidence]} "
+                f"verdict={f.verdict_outcome} "
+                f"receipt={f.receipt_hash[:16]}...")
+        assert [f.value for f in trusted] == ["0.1.1"]
+        assert any(f.status == "superseded" for f in history)
+
+        # 5) Chain verifies, survives reload, anchor detects edits.
+        anchor = memory.anchor()
+        reloaded = SemanticMemory(store_path)
+        ok = (memory.verify_chain(anchor=anchor)
+              and reloaded.verify_chain(anchor=anchor)
+              and [f.value for f in reloaded.query(
+                  "evidence-first-claims", "version")] == ["0.1.1"])
+        out(f"[5] store chain valid: {ok} "
+            f"(anchor length={anchor[0]}, head={anchor[1][:16]}...; "
+            f"reloaded from disk)")
+        return 0 if ok else 1
+
+
 def run_verify_cycle(path: str, out=print) -> int:
     """Recompute a committed cycle artifact (skills/cycles/*.json).
 
@@ -292,12 +392,14 @@ def main(argv: list[str] | None = None) -> int:
         return run_improve_demo()
     if argv == ["eval"]:
         return run_eval()
+    if argv == ["memory-demo"]:
+        return run_memory_demo()
     if argv[0] == "verify-cycle" and len(argv) == 2:
         return run_verify_cycle(argv[1])
     # Unknown commands and extra arguments are usage errors (exit
     # 2), never silently ignored.
     print("usage: python3 -m evidence_runtime "
-          "[demo|improve-demo|eval|verify-cycle <path>]",
+          "[demo|improve-demo|eval|memory-demo|verify-cycle <path>]",
           file=sys.stderr)
     return 2
 

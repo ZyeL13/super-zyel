@@ -15,6 +15,8 @@ never lowers the bar:
     shipped           -> commit
     action_done       -> at least one recognised evidence kind
     skill_improvement -> eval_report
+    fact_asserted     -> at least one recognised evidence kind
+                         (semantic memory entry; see memory.py)
 
 Evidence CONTENT is schema-validated per kind, not just attached.
 Semantically empty evidence (``b"{}"``, ``b"pass"``, a failed test
@@ -69,7 +71,13 @@ CANONICAL_REQUIRED_EVIDENCE: dict[str, tuple[str, ...]] = {
     "shipped": ("commit",),
     "action_done": (),
     "skill_improvement": ("eval_report",),
+    "fact_asserted": (),
 }
+
+# Claim types whose canonical bar is "at least one recognised
+# evidence kind" rather than a fixed kind list. The claimant still
+# cannot lower it to zero or invent kinds.
+ANY_EVIDENCE_CLAIM_TYPES = frozenset({"action_done", "fact_asserted"})
 
 RECOGNISED_EVIDENCE_KINDS = frozenset({
     "commit", "test_report", "eval_report", "market_snapshot",
@@ -305,14 +313,14 @@ def evaluate(claim: Claim,
         else:
             checks.append(Check(f"evidence:{kind}", "missing",
                                 f"no {kind} evidence attached"))
-    if claim.claim_type == "action_done" and not required:
+    if claim.claim_type in ANY_EVIDENCE_CLAIM_TYPES and not required:
         if present & RECOGNISED_EVIDENCE_KINDS:
             checks.append(Check("evidence:any", "pass",
                                 "recognised evidence attached"))
         else:
             checks.append(Check(
                 "evidence:any", "missing",
-                "action_done requires at least one recognised "
+                f"{claim.claim_type} requires at least one recognised "
                 "evidence kind"))
 
     seen_ids: set[str] = set()

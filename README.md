@@ -26,8 +26,9 @@ Mau lihat langsung?
 python3 -m evidence_runtime               # demo klaim + gate + receipt
 python3 -m evidence_runtime improve-demo  # demo loop self-improvement
 python3 -m evidence_runtime eval          # jalanin eval suite skill
+python3 -m evidence_runtime memory-demo   # demo memori semantik
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
-python3 -m pytest                         # 164 tes
+python3 -m pytest                         # 206 tes
 ```
 
 Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
@@ -45,6 +46,14 @@ Kenapa? Karena skill itu instruksi yang bakal diikuti agent, jadi perlakuannya h
 Siklus pertamanya sudah kejadian beneran, bukan demo: skill `evidence-first-claims` naik ke v0.1.1 lewat proposal IMP-REAL-001, eval runner membuktikan 10/12 jadi 12/12, gate ACCEPTED, manusia approve, receipt `de1de0e4` tercatat di `skills/receipts.jsonl`. Terus auditor luar nunjuk lubangnya: receipt doang itu nggak membuktikan apa-apa, karena proposal, laporan eval, dan verdict-nya nggak ikut ke-commit, jadi receipt karangan tangan verifikasinya identik. Bener juga. Makanya sekarang jalur apply resminya, `apply_and_record_cycle`, wajib ninggalin artefak lengkap di `skills/cycles/<proposal-id>.json`: target artefaknya dicek sebelum apply, dan kalau nulis artefaknya gagal, apply-nya di-rollback, jadi nggak ada siklus yang diterapkan tanpa artefak lewat jalur itu. (API level bawahnya, `apply_proposal`, masih ada dan memang nggak ninggalin artefak; jaminannya cuma berlaku di jalur resmi tadi, gue tulis apa adanya.) Siapa pun bisa hitung ulang binding artefaknya pakai `verify-cycle`: exit 0 cuma buat PASS bersih, exit 3 buat status gap, exit 1 buat FAIL. Artefak IMP-REAL-001 sendiri hasil rekonstruksi belakangan, dan dia ngaku apa adanya: verdict hash aslinya nggak bisa dihitung ulang karena metadata proposal aslinya nggak kesimpan, jadi statusnya `PASS_WITH_RECONSTRUCTION_GAP` dengan exit 3, bukan PASS bersih. Deklarasi rekonstruksi itu sendiri bukan bukti asal-usul, siapa pun bisa nulis deklarasi, makanya status gap nggak pernah exit 0. Approval manusia juga gue tulis jujur sebagai atestasi operator, bukan bukti identitas kriptografis.
 
 Satu batas lagi yang sekarang kelihatan: skill-nya sudah mentok di plafon suite, 12/12. Patch berikutnya ke skill itu nggak akan bisa lolos gate eval sampai suite-nya ditambah kasus baru yang konten sekarang gagal. Nambah kasus itu perubahan yang harus di-review manusia, bukan diakali agent.
+
+## Terus memorinya gimana?
+
+Sama galaknya. Super-zyel sekarang punya memori semantik, tapi isinya bukan fakta telanjang yang entah datang dari mana. Setiap fakta yang mau masuk harus lewat gate yang sama: subjek, predikat, nilai, siapa yang ngaku, dan bukti yang hash-nya dicek. Ada bukti dan lolos, faktanya dipercaya. Nggak ada bukti, dia disimpan sebagai belum terverifikasi dan nggak akan pernah dikembalikan sebagai fakta terpercaya. Buktinya palsu, ditolak, dan penolakannya ikut tercatat.
+
+Yang paling gue suka: kalau dua fakta terpercaya saling bertabrakan, nggak ada yang diam-diam menang. Dua-duanya disimpan, dua-duanya ditandai contested, dan query terpercaya nggak mengembalikan satu pun sampai konfliknya diselesaikan secara eksplisit lewat supersede yang juga harus bawa bukti dan alasan. Fakta lama yang digantikan tetap ada di store, ditandai superseded, nggak pernah dihapus. Dan setiap hasil query selalu bawa provenance-nya: sumbernya siapa, buktinya apa, verdict dan receipt-nya mana. Nggak ada API yang ngasih nilai doang tanpa asal-usulnya. Confidence juga dihitung dari bukti dan koroborasi sumber berbeda, bukan dikarang yang ngaku.
+
+Batas jujurnya tetap sama kayak bagian lain: provenance membuktikan siapa yang ngaku dan bukti apa yang dia bawa, bukan membuktikan faktanya benar. Bukti karangan yang bentuknya rapi masih bisa lolos skema, dan deteksi konfliknya masih pencocokan subjek+predikat persis, belum ada pemahaman bahasa. Itu gue tulis apa adanya, bukan gue tutup-tutupi.
 
 ## Ini gabungan dari mana?
 

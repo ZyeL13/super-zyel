@@ -56,7 +56,7 @@ gate around it: a plan's steps can be filed as claims, each step's
 completion needs evidence, and a step without evidence is
 `NEEDS_EVIDENCE`, never silently done.
 
-### 5. Memory architecture — EMBRYO (2 of 4)
+### 5. Memory architecture — EMBRYO (3 of 4)
 
 - **Episodic** — present: the hash-chained receipt ledger is an
   append-only, tamper-evident record of what was claimed, proven, and
@@ -64,8 +64,23 @@ completion needs evidence, and a step without evidence is
 - **Procedural** — present: the curated skills registry (`skills/`),
   versioned and hash-verified. The big archive library stays in the
   separate `zskills` repo; only curated own skills enter here.
-- **Semantic** — absent: no knowledge store yet. When it comes, entries
-  should carry provenance and evidence refs, not bare facts.
+- **Semantic** — embryo: `evidence_runtime/memory.py` is a
+  gate-judged fact store. A (subject, predicate, value) assertion is
+  a `fact_asserted` claim; only ACCEPTED assertions become trusted
+  facts, NEEDS_EVIDENCE assertions are stored unverified and never
+  returned as trusted, REJECTED assertions are audit-trail only.
+  Every fact carries immutable provenance (source, evidence hashes,
+  verdict, receipt) and query never returns a bare value.
+  Contradictions are kept and flagged contested, never silently
+  overwritten; resolution is an explicit evidence-backed supersede,
+  and superseded facts remain in the store. Confidence is derived
+  from evidence kinds and distinct-source corroboration, never
+  self-reported. Records are append-only hash-chained JSONL with an
+  external anchor, like the ledger. Limits, plainly: provenance
+  proves who asserted and what evidence was presented, not truth
+  (the H4 producer-authenticity gap applies); conflict detection is
+  exact subject+predicate only, no NLP entailment; evidence kinds
+  are the gate's recognised kinds, no generic document kind yet.
 - **Working** — absent as a component: context is whatever the host
   agent holds. A bounded, explicit working-memory format is future work.
 
@@ -75,9 +90,11 @@ Knowing what you do not know. Most agents hallucinate with confidence;
 this runtime has a first-class verdict for calibrated ignorance:
 `NEEDS_EVIDENCE`. Missing or unverifiable evidence never becomes
 `ACCEPTED`, objections must reference evidence to be admitted, and
-disputes are capped and recorded. Missing: numeric confidence
-calibration, contradiction detection across claims, and self-critique
-that feeds the learning loop automatically.
+disputes are capped and recorded. Semantic memory adds exact
+subject+predicate contradiction detection (contested facts, derived
+confidence) in miniature. Missing: numeric confidence calibration
+against outcomes, contradiction detection beyond exact matching, and
+self-critique that feeds the learning loop automatically.
 
 ### 7. Grounded agency — EMBRYO
 

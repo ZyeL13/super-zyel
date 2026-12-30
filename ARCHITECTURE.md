@@ -142,3 +142,46 @@ Learning one capability, transferring it, and proving the transfer is
 worth more than another agent framework. Until that experiment passes,
 super-zyel is exactly what the README says: an evidence-first runtime
 with a self-improvement loop — no more, and no less.
+
+## Roadmap: from evidence runtime to verifiable autonomous system
+
+Agreed 2026-12-30 after cross-checking the phase model against the
+current state. The system is at the boundary of phase 1 and 2.
+Blockchain enters late, as a notary, never as the database: memory,
+evidence, computation, and the model stay off-chain; only identity,
+hashes, permissions, and settlement ever go on-chain. The full memory
+and the agent's chain-of-thought never go on-chain — only hashes,
+metadata, signatures, and proofs that need independent verification.
+Original data stays off-chain, encrypted, access-controlled.
+
+1. **Planning foundation** (next). Plan-as-claims: a multi-step plan
+   split into per-step claims with dependency tracking, execution
+   state, and outcome evaluation. A step without evidence cannot
+   count as done. This completes the cognitive core's missing piece.
+2. **Cryptographic identity.** Human approval signatures and agent
+   verdict signatures replace boolean attestation. Identity needs a
+   full lifecycle, not just a wallet: key rotation, revocation,
+   delegation scope, expiry, replay protection, and recovery when a
+   key is lost or compromised. A signature proves who approved what;
+   it never proves the approval was correct or informed.
+3. **Verifiable ledger.** Hash-chained receipts plus external
+   checkpoints and proof bundles, so a third party can audit history
+   without trusting our server. A hash anchored anywhere does not by
+   itself prove the ledger is complete.
+4. **Solana anchoring.** Periodic anchoring of ledger/memory/cycle
+   hashes, receipt verification, external timestamps, recovery.
+   Solana is the first anchoring provider because it is cheap, fast,
+   and the ecosystem this project already lives in.
+5. **Decentralized agent network.** Cross-agent verification,
+   reputation, dispute, and agent economy. Only meaningful once the
+   earlier phases are used by people other than the builder.
+
+One architectural decision not to get wrong: **the ledger stays
+chain-agnostic.** Solana is one anchoring provider behind an
+interface, not the foundation of the system. If anchoring moves to
+Ethereum, Base, or anywhere else, the cognitive core and trust
+engine must not move with it.
+
+The direction this implies: super-zyel is becoming a verifiable
+autonomous system, not an AGI claim. That is the more concrete
+thing to build.

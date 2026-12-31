@@ -21,8 +21,19 @@ committed artifacts alone:
 - receipt: the ledger record (seq/hash/verdict_hash/...);
 - approval: ``human_approved``, ``approved_by`` label, ``approved_at``.
 
-Approval has two strengths, labelled in the artifact as
-``approval_kind``: ``legacy-attestation`` vs ``identity-signed``.
+Approval strengths are labelled in the artifact as
+``approval_kind`` (``legacy-attestation`` vs ``identity-signed``)
+plus ``approval_anchoring`` (``legacy-attestation`` /
+``identity-anchored`` / ``identity-unanchored``): a signed approval
+verified against a registry nobody pinned is identity-unanchored,
+because the registry file's genesis is then asserted, not trusted
+(audit eca06e3 N1). Applying on an unanchored signed approval is
+refused unless the operator explicitly passes
+``accept_unanchored_identity=True``; verifying one earns
+``PASS-UNANCHORED`` (CLI exit 3), never plain PASS. A legacy
+boolean approval earns ``PASS-LEGACY`` (exit 3), never plain PASS
+either. Plain PASS is reserved for a signed approval verified
+against a pinned registry.
 The legacy path records a boolean
 attestation by the operator who ran apply: whoever can write the
 artifact can write ``human_approved: true``, and the artifact says
@@ -124,10 +135,34 @@ def build_cycle_artifact(proposal: SkillPatchProposal, verdict: Verdict,
                          receipt: Receipt, *, approved_by: str,
                          approved_at: str | None = None,
                          reconstruction: dict | None = None,
-                         signed_approval: dict | None = None) -> dict:
-    """Assemble the committable record of one applied cycle."""
+                         signed_approval: dict | None = None,
+                         approval_anchoring: str | None = None) -> dict:
+    """Assemble the committable record of one applied cycle.
+
+    approval_anchoring records how the approval was anchored at
+    apply time. It defaults to the weakest honest label for the
+    kind ("legacy-attestation", or "identity-unanchored" for a
+    signed approval): claiming "identity-anchored" requires the
+    caller to have actually pinned the registry, which
+    apply_and_record_cycle computes from the pins in force."""
     if proposal.eval_report is None or proposal.eval_evidence is None:
         raise ValueError("cycle artifact needs the eval report + evidence")
+    if approval_anchoring is None:
+        approval_anchoring = ("identity-unanchored" if signed_approval
+                              else "legacy-attestation")
+    if approval_anchoring not in ("legacy-attestation",
+                                  "identity-anchored",
+                                  "identity-unanchored"):
+        raise ValueError(
+            f"unknown approval_anchoring: {approval_anchoring!r}")
+    if signed_approval is None and \
+            approval_anchoring != "legacy-attestation":
+        raise ValueError(
+            "unsigned approval cannot claim identity anchoring")
+    if signed_approval is not None and \
+            approval_anchoring == "legacy-attestation":
+        raise ValueError(
+            "signed approval cannot claim legacy anchoring")
     ref = proposal.eval_evidence
     artifact = {
         "format": ARTIFACT_FORMAT,
@@ -158,6 +193,7 @@ def build_cycle_artifact(proposal: SkillPatchProposal, verdict: Verdict,
             "human_approved": True,
             "approval_kind": "identity-signed" if signed_approval
                     else "legacy-attestation",
+            "approval_anchoring": approval_anchoring,
             "approved_by": approved_by,
             "approved_at": approved_at or now_iso(),
             "note": SIGNED_APPROVAL_NOTE if signed_approval
@@ -212,13 +248,15 @@ def write_cycle_artifact(registry: SkillRegistry,
                          approved_by: str,
                          approved_at: str | None = None,
                          reconstruction: dict | None = None,
-                         signed_approval: dict | None = None) -> Path:
+                         signed_approval: dict | None = None,
+                         approval_anchoring: str | None = None) -> Path:
     """Write skills/cycles/<proposal-id>.json next to the registry."""
     path = _artifact_target(registry, proposal.id)
     artifact = build_cycle_artifact(
         proposal, verdict, receipt, approved_by=approved_by,
         approved_at=approved_at, reconstruction=reconstruction,
-        signed_approval=signed_approval)
+        signed_approval=signed_approval,
+        approval_anchoring=approval_anchoring)
     artifact["proposal"]["base_content"] = base_content
     _atomic_write(path, (json.dumps(artifact, indent=2,
                                      ensure_ascii=False) + "\n").encode())
@@ -237,6 +275,7 @@ def apply_and_record_cycle(registry: SkillRegistry,
                            approver_keypair=None,
                            expected_registry_anchor=None,
                            expected_genesis_fingerprint: str | None = None,
+                           accept_unanchored_identity: bool = False,
                            ) -> tuple[Receipt, Path]:
     """Apply an approved proposal and emit its cycle artifact.
 
@@ -249,10 +288,22 @@ def apply_and_record_cycle(registry: SkillRegistry,
     propagates: through this API there is no applied cycle without
     its artifact, and no silent half-state. Base content is
     captured before apply overwrites it; without it the artifact
-    could not be re-scored by a verifier."""
+    could not be re-scored by a verifier.
+
+    Audit eca06e3 N1: a signed approval verified against an
+    UNPINNED identity registry is refused by default -- whoever
+    wrote that registry file chose its genesis, so its grants are
+    asserted, not trusted. Pin the registry (constructor pins or
+    expected_registry_anchor / expected_genesis_fingerprint), or
+    explicitly pass accept_unanchored_identity=True; the artifact
+    then records approval_anchoring="identity-unanchored"."""
+    if type(accept_unanchored_identity) is not bool:
+        raise ValueError(
+            "accept_unanchored_identity must be a bool")
     entry = registry.get(proposal.skill_name)
     if entry is None:
         raise ValueError(f"unknown skill: {proposal.skill_name}")
+    approval_anchoring = "legacy-attestation"
     if signed_approval is not None:
         # Phase-2 strong path: verify the signature, granted
         # scope/human-rooted authority, expiry, revocation, and
@@ -277,6 +328,18 @@ def apply_and_record_cycle(registry: SkillRegistry,
                 expected_anchor=expected_registry_anchor,
                 expected_genesis_fingerprint=
                 expected_genesis_fingerprint)
+        approval_anchoring = identity_registry.anchoring_label(
+            expected_anchor=expected_registry_anchor,
+            expected_genesis_fingerprint=
+            expected_genesis_fingerprint)
+        if approval_anchoring == "identity-unanchored" and \
+                not accept_unanchored_identity:
+            raise ValueError(
+                "signed approval against an unpinned identity "
+                "registry refused: pin the genesis fingerprint "
+                "or a registry anchor, or pass "
+                "accept_unanchored_identity=True to apply under "
+                "an identity-unanchored label")
         from .identity import CTX_APPROVAL
         identity_registry.verify_signed_payload(
             signed_approval, expected_context=CTX_APPROVAL,
@@ -327,7 +390,8 @@ def apply_and_record_cycle(registry: SkillRegistry,
         path = write_cycle_artifact(
             registry, proposal, verdict, receipt,
             base_content=base_content, approved_by=approved_by,
-            approved_at=approved_at, signed_approval=signed_approval)
+            approved_at=approved_at, signed_approval=signed_approval,
+            approval_anchoring=approval_anchoring)
     except BaseException:
         receipts = getattr(ledger, "receipts", None)
         if receipts is not None:
@@ -361,17 +425,25 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
                           ) -> dict:
     """Recompute a cycle artifact from its committed contents.
 
-    Returns {"status": PASS | PASS_WITH_RECONSTRUCTION_GAP |
-    UNVERIFIED | FAIL, "checks": [{name, status, detail}]}.
-    A signed approval that cannot be checked (no identity
-    registry supplied) earns check status "unverified" and overall
-    UNVERIFIED -- never a PASS-family status. Never raises on
-    malformed input: malformed is a FAIL with the reason named."""
+    Returns {"status": ..., "approval_anchoring": ...,
+    "checks": [{name, status, detail}]}. Plain PASS is reserved
+    for a signed approval verified against a PINNED identity
+    registry. Weaker approvals keep their label in the status:
+    signed-but-unpinned registry -> PASS-UNANCHORED, legacy
+    boolean attestation -> PASS-LEGACY, signed approval with no
+    registry supplied -> UNVERIFIED (check status "unverified").
+    PASS_WITH_RECONSTRUCTION_GAP stands when the only failure is
+    the declared receipt-binding gap; the approval checks still
+    name its strength. Never raises on malformed input: malformed
+    is a FAIL with the reason named."""
     checks: list[dict] = []
+    approval_strength: str | None = None
 
     def fail(name: str, detail: str) -> dict:
         checks.append(_check(name, False, detail))
-        return {"status": "FAIL", "checks": checks}
+        return {"status": "FAIL",
+                "approval_anchoring": approval_strength,
+                "checks": checks}
 
     if not isinstance(artifact, dict):
         return fail("artifact:format", "artifact is not a JSON object")
@@ -577,24 +649,45 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
         f"!= committed verdict hash {verdict_hash[:16]}...; the "
         f"receipt does not verifiably commit to this verdict"))
 
-    # --- approval: legacy attestation, or signed when present ---
+    # --- approval: legacy attestation, or signed when present.
+    # Strength is tracked explicitly: plain PASS requires a
+    # signed approval verified against a pinned registry (N1);
+    # legacy and unanchored approvals keep their label in the
+    # overall status (M5), never composing into plain PASS. ---
     signed_approval = approval.get("signed_approval")
     approval_kind = approval.get("approval_kind")
+    recorded_anchoring = approval.get("approval_anchoring")
     kind_ok = approval_kind is None or approval_kind == (
         "identity-signed" if signed_approval is not None
         else "legacy-attestation")
+    anchoring_ok = recorded_anchoring is None or (
+        recorded_anchoring in ("identity-anchored",
+                               "identity-unanchored")
+        if signed_approval is not None
+        else recorded_anchoring == "legacy-attestation")
     checks.append(_check(
         "approval:recorded",
         approval.get("human_approved") is True
         and isinstance(approval.get("approved_by"), str)
-        and bool(approval["approved_by"].strip()) and kind_ok,
+        and bool(approval["approved_by"].strip()) and kind_ok
+        and anchoring_ok,
         "approval_kind: identity-signed; human approval signed by "
-        "a registered identity (see approval:signature)"
+        "a registered identity (see approval:signature); "
+        f"approval_anchoring recorded at apply: "
+        f"{recorded_anchoring or 'not recorded (pre-anchoring artifact)'}"
         if signed_approval is not None else
         "approval_kind: legacy-attestation; boolean human approval "
         "attested by the operator (legacy attestation, not "
         "identity proof)"))
-    if signed_approval is not None:
+    if signed_approval is None:
+        approval_strength = "legacy-attestation"
+        checks.append(_check(
+            "approval:anchoring", False,
+            "LEGACY: approval is a boolean operator attestation, "
+            "not an identity signature; overall status is "
+            "PASS-LEGACY at best, never plain PASS",
+            status="legacy"))
+    else:
         from .identity import CTX_APPROVAL
         binding_ok = isinstance(signed_approval, dict) and \
             signed_approval.get("context") == CTX_APPROVAL and \
@@ -604,6 +697,7 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
             approval.get("approver_fingerprint") == \
             signed_approval.get("fingerprint")
         if not binding_ok:
+            approval_strength = "unverified"
             checks.append(_check(
                 "approval:signature", False,
                 "signed approval does not commit to this proposal "
@@ -611,11 +705,18 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
         elif identity_registry is None:
             # An unchecked signature earns nothing: distinct
             # unverified check + overall UNVERIFIED, never PASS.
+            approval_strength = "unverified"
             checks.append(_check(
                 "approval:signature", False,
                 "signed approval present but NOT verified: "
                 "cryptographic verification needs the identity "
                 "registry (not supplied)",
+                status="unverified"))
+            checks.append(_check(
+                "approval:anchoring", False,
+                "UNVERIFIED: no identity registry supplied, so "
+                "neither the signature nor its anchoring can be "
+                "checked",
                 status="unverified"))
         else:
             try:
@@ -640,7 +741,30 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
                     "recorded there for this exact payload; "
                     "authorization evaluated at the "
                     "signer-asserted signing timestamp"))
+                approval_strength = \
+                    identity_registry.anchoring_label(
+                        expected_anchor=expected_registry_anchor,
+                        expected_genesis_fingerprint=
+                        expected_genesis_fingerprint)
+                if approval_strength == "identity-anchored":
+                    checks.append(_check(
+                        "approval:anchoring", True,
+                        "identity-anchored: registry genesis/anchor "
+                        "pinned by the verifier, so the granting "
+                        "registry is the one the verifier trusts"))
+                else:
+                    checks.append(_check(
+                        "approval:anchoring", False,
+                        "UNANCHORED: signature verifies against "
+                        "the supplied registry, but nobody pinned "
+                        "its genesis/anchor, so a substituted "
+                        "registry would verify identically; "
+                        "overall status is PASS-UNANCHORED at "
+                        "best. Pin --genesis-fingerprint/--anchor "
+                        "for plain PASS",
+                        status="unanchored"))
             except ValueError as exc:
+                approval_strength = "unverified"
                 checks.append(_check(
                     "approval:signature", False,
                     f"approval signature does not verify: {exc}"))
@@ -688,20 +812,34 @@ def verify_cycle_artifact(artifact, registry: SkillRegistry | None = None,
 
     failed = [c for c in checks if c["status"] == "fail"]
     unverified = [c for c in checks if c["status"] == "unverified"]
-    if not failed and not unverified:
-        return {"status": "PASS", "checks": checks}
-    if [c["name"] for c in failed] == ["receipt:verdict_binding"] \
-            and reconstruction_valid and not unverified:
-        return {"status": "PASS_WITH_RECONSTRUCTION_GAP",
-                "checks": checks}
-    if not failed or ([c["name"] for c in failed]
-                      == ["receipt:verdict_binding"]
-                      and reconstruction_valid):
+    gap_only = [c["name"] for c in failed] == \
+        ["receipt:verdict_binding"] and reconstruction_valid
+    if unverified and (not failed or gap_only):
         # Only an unchecked signature (plus at most the declared
         # reconstruction gap) stands between this and PASS: that
         # is UNVERIFIED, explicitly not a PASS-family result.
-        return {"status": "UNVERIFIED", "checks": checks}
-    return {"status": "FAIL", "checks": checks}
+        return {"status": "UNVERIFIED",
+                "approval_anchoring": approval_strength,
+                "checks": checks}
+    if gap_only:
+        # The gap status already exits non-zero; the approval
+        # checks above still name legacy/unanchored strength.
+        return {"status": "PASS_WITH_RECONSTRUCTION_GAP",
+                "approval_anchoring": approval_strength,
+                "checks": checks}
+    if failed:
+        return {"status": "FAIL",
+                "approval_anchoring": approval_strength,
+                "checks": checks}
+    # Everything recomputes. The status still states the approval
+    # strength: plain PASS only for identity-anchored.
+    status = {"identity-anchored": "PASS",
+              "identity-unanchored": "PASS-UNANCHORED",
+              "legacy-attestation": "PASS-LEGACY"}.get(
+                  approval_strength, "UNVERIFIED")
+    return {"status": status,
+            "approval_anchoring": approval_strength,
+            "checks": checks}
 
 
 def _reconstruction_errors(reconstruction, receipt_d: dict) -> list[str]:

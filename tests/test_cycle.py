@@ -70,8 +70,12 @@ def test_cycle_artifact_roundtrip_passes(applied_cycle):
     registry, _, _, _, path = applied_cycle
     assert path == registry.root / "cycles" / "IMP-T01.json"
     result = verify_cycle_artifact(load_cycle_artifact(path), registry)
-    assert result["status"] == "PASS", result["checks"]
-    assert all(c["status"] == "pass" for c in result["checks"])
+    # Boolean approval: PASS-LEGACY, never plain PASS (M5/N1).
+    assert result["status"] == "PASS-LEGACY", result["checks"]
+    assert result["approval_anchoring"] == "legacy-attestation"
+    non_pass = {c["name"]: c["status"] for c in result["checks"]
+                if c["status"] != "pass"}
+    assert non_pass == {"approval:anchoring": "legacy"}
 
 
 def test_forged_receipt_fails_verification(applied_cycle):
@@ -87,7 +91,7 @@ def test_forged_receipt_fails_verification(applied_cycle):
     result = verify_cycle_artifact(artifact, registry)
     assert result["status"] == "FAIL"
     failed = {c["name"] for c in result["checks"]
-              if c["status"] != "pass"}
+              if c["status"] == "fail"}
     assert failed == {"receipt:verdict_binding"}
 
 
@@ -138,8 +142,10 @@ def test_backfilled_imp_real_001_is_honest_gap():
     # the reconstructed verdict, and the artifact declares that.
     assert result["status"] == "PASS_WITH_RECONSTRUCTION_GAP"
     failed = [c["name"] for c in result["checks"]
-              if c["status"] != "pass"]
+              if c["status"] == "fail"]
     assert failed == ["receipt:verdict_binding"]
+    # Legacy approval is named in the checks, not hidden by gap.
+    assert result["approval_anchoring"] == "legacy-attestation"
     recon = artifact["reconstruction"]
     assert recon["original_verdict_hash_reproducible"] is False
     assert recon["original_verdict_hash"].startswith("827116a6")
@@ -289,10 +295,12 @@ def test_invalid_reconstruction_declaration_fails(applied_cycle,
         "FAIL"
 
 
-def test_genuine_pass_artifact_exits_zero(tmp_path):
+def test_genuine_legacy_artifact_exits_three(tmp_path):
     # IMP-REAL-001 contents with the binding honestly repaired
     # (receipt commits to the committed verdict, no reconstruction
-    # block, approval time present) is a clean PASS, exit 0.
+    # block, approval time present) recomputes cleanly, but its
+    # approval is a legacy boolean attestation: PASS-LEGACY,
+    # exit 3, never plain PASS exit 0 (M5).
     artifact = load_cycle_artifact(
         ROOT / "skills" / "cycles" / "IMP-REAL-001.json")
     del artifact["reconstruction"]
@@ -317,7 +325,9 @@ def test_genuine_pass_artifact_exits_zero(tmp_path):
     artifact["receipt"] = receipt.to_dict()
     path = tmp_path / "IMP-REAL-001.json"
     path.write_text(json.dumps(artifact), encoding="utf-8")
-    assert run_verify_cycle(str(path), out=lambda *a: None) == 0
+    lines = []
+    assert run_verify_cycle(str(path), out=lines.append) == 3
+    assert any("PASS-LEGACY" in line for line in lines)
 
 
 # --- L1: artifact shape checks ---
@@ -360,7 +370,7 @@ def test_receipt_shape_check_names_the_problem(applied_cycle):
     artifact["receipt"] = receipt.to_dict()
     result = verify_cycle_artifact(artifact, registry)
     failed = {c["name"] for c in result["checks"]
-              if c["status"] != "pass"}
+              if c["status"] == "fail"}
     assert result["status"] == "FAIL"
     assert failed == {"receipt:shape"}
 
@@ -505,13 +515,15 @@ def test_m4_signed_approval_without_registry_is_unverified(
     assert artifact["approval"]["approval_kind"] == \
         "legacy-attestation"
     result = verify_cycle_artifact(artifact, registry)
-    assert result["status"] == "PASS"
+    assert result["status"] == "PASS-LEGACY"
     detail = next(c["detail"] for c in result["checks"]
                   if c["name"] == "approval:recorded")
     assert "legacy-attestation" in detail
     # Garbage signed approval, no registry: UNVERIFIED, never a
     # PASS-family status (the audit M4 forgery).
     artifact["approval"]["approval_kind"] = "identity-signed"
+    artifact["approval"]["approval_anchoring"] = \
+        "identity-unanchored"
     artifact["approval"]["signed_approval"] = {
         "identity_id": "mallory", "fingerprint": "a" * 64,
         "context": "super-zyel/skill-apply-approval/v1",

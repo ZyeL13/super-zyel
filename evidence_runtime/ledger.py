@@ -5,35 +5,44 @@ hash-chained receipt ledger: each receipt commits to the previous
 receipt's hash, so editing or removing history breaks the chain and is
 detectable.
 
-Only verdicts provably produced by the gate are recorded: the gate
-signs every verdict with a runtime-held HMAC key, and append()
-verifies that signature. A verdict object invented elsewhere, or a
-real verdict with its outcome/checks flipped afterwards, has no valid
-signature and is refused. Trust boundary, plainly: code in this
-process that can call gate.evaluate() can obtain signed verdicts
-legitimately and is inside the boundary; the signature stops verdict
-objects arriving from outside that path (deserialized, forged, or
-mutated), it does not stop the gate's own callers.
+Provenance is explicit per receipt (receipt_provenance()/provenance),
+because "recorded" is not one strength:
 
-Phase 2 (identity.py) adds the asymmetric path: a verdict carrying
-an identity signature from a registered agent key (GRANTED scope
-``verdict_sign`` -- registration alone grants nothing; nonce
-consumed in the identity log via an authenticated nonce_use event
-signed by the verdict signer's key, so append() needs
-``signer_keypair``) is accepted when the ledger is given the
-identity registry, even without the per-process HMAC. An identity
-signature that is present but invalid is refused outright, never
-fallen back from.
+- ``"identity-anchored"`` / ``"identity-unanchored"``: the verdict
+  carries BOTH a valid gate HMAC (the gate produced it in this
+  process) AND a valid identity signature from a registered key
+  with GRANTED ``verdict_sign`` scope, verified against a registry
+  the operator pinned (anchored) or did not pin (unanchored -- the
+  registry file's genesis is then exactly as asserted as the
+  signatures it vouches for, so it is labelled, never plain
+  "identity"). ``require_anchored_identity=True`` refuses the
+  unanchored case outright.
+- ``"signer-minted-anchored"`` / ``"signer-minted-unanchored"``:
+  identity signature only, no gate HMAC. A granted signer can sign
+  a hand-made ACCEPTED verdict the gate never evaluated, so this
+  is REFUSED by default; only a ledger constructed with
+  ``allow_signer_minted=True`` records it, under this label, never
+  as gate-produced.
+- ``"legacy-hmac"``: gate HMAC only, no identity signature. The
+  gate signs every verdict with a runtime-held HMAC key, so an
+  invented or outcome-flipped verdict object is refused; but the
+  signing function is callable by any gate importer in-process.
+  Trust boundary, plainly: code in this process that can call
+  gate.evaluate() can obtain signed verdicts legitimately and is
+  inside the boundary; the signature stops verdict objects
+  arriving from outside that path (deserialized, forged, mutated),
+  it does not stop the gate's own callers.
+- ``"unverified-loaded"``: loaded from JSONL; shape only.
 
-When an identity registry is supplied, identity signatures are
-required BY DEFAULT (require_identity_signature=None resolves to
-True); explicitly passing False re-enables the legacy HMAC path,
-and every receipt records its provenance -- ``"identity"`` vs
-``"legacy-hmac"`` -- via receipt_provenance()/provenance, so a
-legacy acceptance is never reported as identity-grade. Pin the
-registry with expected_registry_anchor /
-expected_genesis_fingerprint; mismatch fails closed at
-construction and at every append.
+An identity signature that is present but invalid is refused
+outright, never fallen back from. When an identity registry is
+supplied, identity signatures are required BY DEFAULT
+(require_identity_signature=None resolves to True); explicitly
+passing False re-enables legacy HMAC-only acceptance, labelled.
+Pin the registry with expected_registry_anchor /
+expected_genesis_fingerprint (or pin it at IdentityRegistry
+construction); mismatch fails closed at construction and at every
+append, and pinning is what earns the "-anchored" label.
 """
 from __future__ import annotations
 
@@ -52,17 +61,28 @@ class ReceiptLedger:
     def __init__(self, identity_registry=None,
                  require_identity_signature: bool | None = None,
                  *, expected_registry_anchor=None,
-                 expected_genesis_fingerprint: str | None = None
+                 expected_genesis_fingerprint: str | None = None,
+                 allow_signer_minted: bool = False,
+                 require_anchored_identity: bool = False
                  ) -> None:
         if require_identity_signature is not None and \
                 type(require_identity_signature) is not bool:
             raise ValueError(
                 "require_identity_signature must be a bool or None")
+        for name, flag in (
+                ("allow_signer_minted", allow_signer_minted),
+                ("require_anchored_identity",
+                 require_anchored_identity)):
+            if type(flag) is not bool:
+                raise ValueError(f"{name} must be a bool")
         if identity_registry is None and (
                 expected_registry_anchor is not None
-                or expected_genesis_fingerprint is not None):
+                or expected_genesis_fingerprint is not None
+                or allow_signer_minted
+                or require_anchored_identity):
             raise ValueError(
-                "registry pins supplied without an identity registry")
+                "identity options supplied without an identity "
+                "registry")
         self.receipts: list[Receipt] = []
         self.identity_registry = identity_registry
         # A supplied registry means identity-grade by default;
@@ -74,8 +94,25 @@ class ReceiptLedger:
         self.expected_registry_anchor = expected_registry_anchor
         self.expected_genesis_fingerprint = \
             expected_genesis_fingerprint
+        # Identity signature without gate production: refused
+        # unless explicitly allowed, and then labelled
+        # signer-minted (audit eca06e3 N2).
+        self.allow_signer_minted = allow_signer_minted
+        # Unpinned registry: labelled identity-unanchored by
+        # default, refused outright when this is set (N1).
+        self.require_anchored_identity = require_anchored_identity
         self._provenance: list[str] = []
         self._check_registry_pins()
+
+    def identity_anchored(self) -> bool:
+        """Whether identity results from this ledger are anchored
+        by an operator pin (registry-construction or ledger pin)."""
+        if self.identity_registry is None:
+            return False
+        return self.identity_registry.anchored(
+            expected_anchor=self.expected_registry_anchor,
+            expected_genesis_fingerprint=
+            self.expected_genesis_fingerprint)
 
     def _check_registry_pins(self) -> None:
         if self.identity_registry is not None:
@@ -89,8 +126,13 @@ class ReceiptLedger:
 
     @property
     def provenance(self) -> list[str]:
-        """Per-receipt acceptance path, in seq order: "identity",
-        "legacy-hmac", or "unverified-loaded" (from_jsonl)."""
+        """Per-receipt acceptance path, in seq order:
+        "identity-anchored" / "identity-unanchored" (gate-produced
+        + identity-signed), "signer-minted-anchored" /
+        "signer-minted-unanchored" (identity-signed only, explicit
+        opt-in), "legacy-hmac", or "unverified-loaded"
+        (from_jsonl). There is no plain "identity": anchoring is
+        always stated."""
         return list(self._provenance)
 
     def receipt_provenance(self, seq: int) -> str:
@@ -105,10 +147,12 @@ class ReceiptLedger:
         for identity-signed verdicts: consuming the nonce records
         an authenticated nonce_use event signed by that key."""
         self._check_registry_pins()
-        # Never record a verdict the gate did not produce. Shape
-        # validation alone is not provenance: an invented ACCEPTED
-        # verdict with plausible checks passes validate(), so the
-        # gate's HMAC signature is required as well.
+        # Shape validation alone is not provenance: an invented
+        # ACCEPTED verdict with plausible checks passes validate().
+        # Gate production is proven by the gate HMAC; identity
+        # attestation is proven by the identity signature. The two
+        # are never conflated (audit eca06e3 N2): identity-only is
+        # signer-minted, refused unless explicitly allowed.
         if not isinstance(verdict, Verdict):
             raise ValueError("refusing to record a non-Verdict object")
         errors = verdict.validate()
@@ -123,14 +167,41 @@ class ReceiptLedger:
                 raise ValueError(
                     "verdict carries an identity signature but this "
                     "ledger has no identity registry to verify it")
+            anchored = self.identity_anchored()
+            if self.require_anchored_identity and not anchored:
+                raise ValueError(
+                    "this ledger requires an anchored identity "
+                    "registry (pin the genesis fingerprint or a "
+                    "registry anchor); refusing identity-unanchored "
+                    "verdict")
             from .identity import (CTX_VERDICT,
                                    verdict_identity_fields)
+            # Verify first WITHOUT consuming the nonce: a refusal
+            # below (signer-minted not allowed) must not burn it.
+            self.identity_registry.verify_signed_payload(
+                identity_sig, expected_context=CTX_VERDICT,
+                expected_fields=verdict_identity_fields(verdict),
+                scope="verdict_sign")
+            gate_produced = verdict_signature_valid(verdict)
+            if gate_produced:
+                provenance = ("identity-anchored" if anchored
+                              else "identity-unanchored")
+            elif self.allow_signer_minted:
+                provenance = ("signer-minted-anchored" if anchored
+                              else "signer-minted-unanchored")
+            else:
+                raise ValueError(
+                    "refusing signer-minted verdict: identity "
+                    "signature present but no valid gate signature, "
+                    "so the gate did not produce this verdict. "
+                    "Construct the ledger with "
+                    "allow_signer_minted=True to record it under "
+                    "that label")
             self.identity_registry.verify_signed_payload(
                 identity_sig, expected_context=CTX_VERDICT,
                 expected_fields=verdict_identity_fields(verdict),
                 scope="verdict_sign", consume_nonce=True,
                 nonce_signer_keypair=signer_keypair)
-            provenance = "identity"
         elif self.require_identity_signature:
             raise ValueError(
                 "this ledger requires an identity-signed verdict; "

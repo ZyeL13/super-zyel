@@ -26,7 +26,8 @@ from pathlib import Path
 
 from .adapters import BudgetPolicyEnforcer, StaticEvidenceProducer
 from .checkpoint import (build_bundle, create_checkpoint, export_bundle,
-                         load_bundle, verify_bundle, verify_exit_code)
+                         load_bundle, load_checkpoint, verify_bundle,
+                         verify_exit_code)
 from .cycle import (apply_and_record_cycle, load_cycle_artifact,
                     verify_cycle_artifact)
 from .gate import evaluate
@@ -245,9 +246,10 @@ def run_improve_demo(out=print) -> int:
         result = verify_cycle_artifact(
             load_cycle_artifact(artifact_path), registry)
         out(f"    cycle artifact {artifact_path.name}: "
-            f"{result['status']}")
+            f"{result['status']} (boolean approval is legacy "
+            f"attestation, never plain PASS)")
         ok = (ledger.verify_chain() and not registry.verify()
-              and result["status"] == "PASS")
+              and result["status"] == "PASS-LEGACY")
         return 0 if ok else 1
 
 
@@ -508,16 +510,22 @@ def run_identity_demo(out=print) -> int:
         verdict = evaluate_proposal(registry, proposal, decided_at=T0)
         assert verdict.outcome is Outcome.ACCEPTED
 
-        # Agent signs the verdict; a ledger that requires identity
-        # signatures records it without any shared secret.
+        # Agent signs the gate verdict; a ledger that requires
+        # identity signatures records it only with BOTH the gate
+        # HMAC (gate produced it) and the identity signature
+        # (granted signer attests it), against a registry pinned
+        # to the genesis fingerprint. Identity alone would be
+        # signer-minted and refused.
         sign_verdict_identity(verdict, agent, "agent-1",
                               timestamp=ts())
         id_ledger = ReceiptLedger(
             identity_registry=identities,
-            require_identity_signature=True)
+            require_identity_signature=True,
+            expected_genesis_fingerprint=human.fingerprint)
         receipt = id_ledger.append(verdict, signer_keypair=agent)
-        out(f"[2] agent-signed verdict recorded in identity ledger "
-            f"(receipt {receipt.hash[:16]}...); no HMAC involved")
+        out(f"[2] gate+agent-signed verdict recorded in identity "
+            f"ledger (receipt {receipt.hash[:16]}..., provenance "
+            f"{id_ledger.receipt_provenance(receipt.seq)})")
 
         # Delegated signed approval applies the patch.
         approval = make_skill_approval(
@@ -527,10 +535,12 @@ def run_identity_demo(out=print) -> int:
         receipt, artifact_path = apply_and_record_cycle(
             registry, proposal, verdict, ledger,
             signed_approval=approval, identity_registry=identities,
-            approver_keypair=agent)
+            approver_keypair=agent,
+            expected_genesis_fingerprint=human.fingerprint)
         result = verify_cycle_artifact(
             load_cycle_artifact(artifact_path), registry,
-            identity_registry=identities)
+            identity_registry=identities,
+            expected_genesis_fingerprint=human.fingerprint)
         out(f"[3] delegated signed approval applied {entry.name} "
             f"v{registry.get(entry.name).version}; artifact "
             f"{result['status']} (signature + recorded nonce "
@@ -637,7 +647,8 @@ def _demo_records(store: str, notes: list[str]) -> list[dict]:
 def run_checkpoint_demo(out=print) -> int:
     """Verifiable ledger on scratch state: signed checkpoint over
     two stores, proof bundle verified independently (bundle only),
-    tamper and truncation FAIL, append + next checkpoint proves
+    tamper FAILs, truncation is refused at checkpoint creation,
+    append + next checkpoint proves
     consistency. No blockchain: the checkpoint hash is the value a
     future anchoring provider would publish."""
     import copy
@@ -659,6 +670,7 @@ def run_checkpoint_demo(out=print) -> int:
         cp1 = create_checkpoint(
             stores, seq=1, signer_keypair=operator,
             signer_id="operator", identity_registry=identities,
+            expected_genesis_fingerprint=operator.fingerprint,
             created_at=now)
         bundle = build_bundle(cp1, stores,
                               proof_indices={"memory": [0]})
@@ -681,18 +693,18 @@ def run_checkpoint_demo(out=print) -> int:
 
         truncated = copy.deepcopy(stores)
         truncated["receipts"] = truncated["receipts"][:1]
-        bad_bundle = build_bundle(
-            create_checkpoint(truncated, seq=2, prev_checkpoint=cp1,
-                              signer_keypair=operator,
-                              signer_id="operator",
-                              identity_registry=identities,
-                              created_at=now),
-            truncated, previous_checkpoint=cp1)
-        result = verify_bundle(bad_bundle, previous_checkpoint=cp1,
-                               require_signed=True)
-        out(f"[3] truncated store re-checkpointed: {result['status']} "
-            f"(monotonic/prefix checks vs checkpoint 1)")
-        assert result["status"] == "FAIL"
+        try:
+            create_checkpoint(
+                truncated, seq=2, prev_checkpoint=cp1,
+                signer_keypair=operator, signer_id="operator",
+                identity_registry=identities,
+                expected_genesis_fingerprint=operator.fingerprint,
+                created_at=now)
+            out("[3] ERROR: truncated store was checkpointed")
+            return 1
+        except ValueError as exc:
+            out(f"[3] truncated store re-checkpoint refused at "
+                f"creation: {str(exc)[:110]}...")
 
         grown = copy.deepcopy(stores)
         grown["receipts"] = _demo_records(
@@ -702,7 +714,9 @@ def run_checkpoint_demo(out=print) -> int:
         cp2 = create_checkpoint(
             grown, seq=2, prev_checkpoint=cp1,
             signer_keypair=operator, signer_id="operator",
-            identity_registry=identities, created_at=now)
+            identity_registry=identities,
+            expected_genesis_fingerprint=operator.fingerprint,
+            created_at=now)
         bundle2 = build_bundle(cp2, grown, previous_checkpoint=cp1,
                                proof_indices={"receipts": [3],
                                               "memory": [1]})
@@ -729,9 +743,10 @@ def run_verify_bundle(path: str, out=print, *,
         bundle = load_bundle(path)
         previous = None
         if previous_path is not None:
-            previous = json.loads(
-                Path(previous_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+            # Strict parse (N3): duplicate keys / absurd nesting
+            # FAIL, never last-wins PASS or a RecursionError crash.
+            previous = load_checkpoint(previous_path)
+    except (OSError, ValueError, RecursionError) as exc:
         out(f"verify-bundle {path}: FAIL (unreadable: {exc})")
         return 1
     result = verify_bundle(
@@ -754,12 +769,15 @@ def run_verify_cycle(path: str, out=print, *,
                      anchor: str | None = None) -> int:
     """Recompute a committed cycle artifact (skills/cycles/*.json).
 
-    Exit codes: 0 only on a clean PASS; 3 on
+    Exit codes: 0 only on a clean PASS (signed approval verified
+    against a registry pinned via --genesis-fingerprint/--anchor);
+    3 on PASS-UNANCHORED (signed approval, unpinned registry),
+    PASS-LEGACY (boolean attestation), and
     PASS_WITH_RECONSTRUCTION_GAP (a declared reconstruction is not
-    provenance, so automation must never read the gap as a pass);
-    4 on UNVERIFIED (signed approval present but no identity
-    registry supplied via --registry to check it against);
-    1 on FAIL; 2 on usage errors."""
+    provenance) -- automation must never read any of them as a
+    plain pass; 4 on UNVERIFIED (signed approval present but no
+    identity registry supplied via --registry to check it
+    against); 1 on FAIL; 2 on usage errors."""
     skills = Path(__file__).resolve().parent.parent / "skills"
     try:
         artifact = load_cycle_artifact(path)
@@ -778,7 +796,7 @@ def run_verify_cycle(path: str, out=print, *,
             out("verify-cycle: FAIL (--genesis-fingerprint/--anchor "
                 "need --registry)")
             return 1
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         out(f"verify-cycle {path}: FAIL (unreadable: {exc})")
         return 1
     result = verify_cycle_artifact(
@@ -792,7 +810,8 @@ def run_verify_cycle(path: str, out=print, *,
     reconstruction = artifact.get("reconstruction")
     if isinstance(reconstruction, dict) and reconstruction.get("note"):
         out(f"    reconstruction: {reconstruction['note']}")
-    return {"PASS": 0, "PASS_WITH_RECONSTRUCTION_GAP": 3,
+    return {"PASS": 0, "PASS-UNANCHORED": 3, "PASS-LEGACY": 3,
+            "PASS_WITH_RECONSTRUCTION_GAP": 3,
             "UNVERIFIED": 4}.get(result["status"], 1)
 
 

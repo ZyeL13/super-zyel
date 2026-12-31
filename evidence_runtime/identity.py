@@ -52,6 +52,14 @@ Honest limits, plainly:
   ``expected_genesis_fingerprint`` / ``expected_anchor`` (prefix
   anchor) in every consumer, or a substituted registry file with a
   substituted genesis is indistinguishable from the real one.
+  Consumers therefore never report plain identity-grade success
+  against an unpinned registry: results are labelled
+  ``identity-anchored`` vs ``identity-unanchored`` (ledger
+  provenance, cycle-artifact approval anchoring,
+  ``PASS-UNANCHORED`` verify status), mirroring verify-bundle's
+  anchored-only PASS. Pinning is the operator's explicit act;
+  ``IdentityRegistry.anchored()`` is the single definition of
+  whether a pin is in force.
 - Event timestamps are signer-asserted. Replay enforces
   non-decreasing recorded_at (strict monotonicity, no skew
   allowance: a single registry is written by one operator clock;
@@ -583,6 +591,39 @@ class IdentityRegistry:
             if identity.get("genesis"):
                 return identity["keys"][0]["fingerprint"]
         return None
+
+    def anchored(self, *, expected_anchor=None,
+                 expected_genesis_fingerprint: str | None = None
+                 ) -> bool:
+        """True iff a trust pin is in force for this registry:
+        a genesis-fingerprint pin or a non-empty prefix-anchor
+        pin, supplied either at construction or by the consumer
+        asking. This only reports whether a pin EXISTS;
+        check_expected() is what enforces that the registry
+        actually matches it (consumers call both). An anchor of
+        length 0 pins the empty prefix -- it anchors nothing and
+        does not count. Without a pin, whoever wrote the registry
+        file chose its genesis, so identity-grade results against
+        it must be labelled unanchored, never plain."""
+        if self.expected_genesis_fingerprint is not None or \
+                expected_genesis_fingerprint is not None:
+            return True
+        for anchor in (self.expected_anchor, expected_anchor):
+            if isinstance(anchor, (tuple, list)) \
+                    and len(anchor) == 2 \
+                    and type(anchor[0]) is int and anchor[0] >= 1:
+                return True
+        return False
+
+    def anchoring_label(self, *, expected_anchor=None,
+                        expected_genesis_fingerprint: str | None = None
+                        ) -> str:
+        """The shared provenance vocabulary: "identity-anchored"
+        when pinned, "identity-unanchored" when not."""
+        return "identity-anchored" if self.anchored(
+            expected_anchor=expected_anchor,
+            expected_genesis_fingerprint=
+            expected_genesis_fingerprint) else "identity-unanchored"
 
     def check_expected(self, *, expected_anchor=None,
                        expected_genesis_fingerprint: str | None = None
@@ -1659,7 +1700,8 @@ class IdentityRegistry:
         delegation_id, root = self._authorize(
             identity_id, scope, at_dt)
         return {"identity_id": identity_id, "scope": scope,
-                "delegation_id": delegation_id, "root_id": root}
+                "delegation_id": delegation_id, "root_id": root,
+                "anchoring": self.anchoring_label()}
 
     def verify_signed_payload(
             self, signed, *, expected_context: str,
@@ -1689,7 +1731,10 @@ class IdentityRegistry:
         cycle artifact is re-verified. historical=True verifies an
         old signature as of its signer-asserted timestamp instead
         of demanding freshness. Returns {identity_id, fingerprint,
-        delegation_id, root_id, scope, timestamp_basis}."""
+        delegation_id, root_id, scope, timestamp_basis,
+        anchoring}. anchoring is identity-anchored only when this
+        registry carries a constructor pin; consumers supplying
+        their own pins compute it via anchoring_label(...)."""
         _validate_signed_shape(signed)
         if signed["context"] != expected_context:
             raise ValueError(
@@ -1812,7 +1857,8 @@ class IdentityRegistry:
                 "fingerprint": signed["fingerprint"],
                 "delegation_id": delegation_id, "root_id": root_id,
                 "scope": scope,
-                "timestamp_basis": "signer-asserted"}
+                "timestamp_basis": "signer-asserted",
+                "anchoring": self.anchoring_label()}
 
 
 # ------------------------------------------------------------------
@@ -1840,10 +1886,16 @@ def make_skill_approval(keypair: KeyPair, identity_id: str,
 def sign_verdict_identity(verdict, keypair: KeyPair, identity_id: str,
                           *, nonce: str | None = None,
                           timestamp: str | None = None):
-    """Sign a gate verdict with an agent identity key. Unlike the
+    """Sign a verdict with an agent identity key. Unlike the
     per-process HMAC, any third party with the identity registry
     can verify this without a shared secret; producing it requires
-    possessing the private key, which is the point."""
+    possessing the private key, which is the point. Signing alone
+    does not prove the gate produced the verdict -- a granted
+    signer can sign a hand-made verdict object. ReceiptLedger is
+    where that distinction is enforced: gate HMAC + identity
+    signature records as identity-grade, identity signature alone
+    is refused unless the ledger explicitly allows signer-minted
+    verdicts, and then it is labelled signer-minted."""
     errors = verdict.validate()
     if errors:
         raise ValueError(f"refusing to sign invalid verdict: {errors}")

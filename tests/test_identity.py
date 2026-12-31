@@ -449,12 +449,13 @@ def test_identity_signed_verdict_in_ledger(reg):
     sign_verdict_identity(
         verdict, agent, "agent-1",
         timestamp=datetime.now(timezone.utc).isoformat())
-    # Simulate cross-process: strip the HMAC entirely.
-    verdict.signature = ""
+    # Gate HMAC (gate produced it) + identity signature (granted
+    # signer attests it); unpinned registry => identity-unanchored.
     ledger = ReceiptLedger(identity_registry=registry,
                            require_identity_signature=True)
     receipt = ledger.append(verdict, signer_keypair=agent)
     assert receipt.claim_id == "CLM-ID-1"
+    assert ledger.receipt_provenance(1) == "identity-unanchored"
     # Replay of the same signed verdict: nonce consumed.
     with pytest.raises(ValueError):
         ledger.append(verdict)
@@ -521,12 +522,16 @@ def test_signed_approval_applies_and_artifact_verifies(tmp_path):
     _receipt, path = apply_and_record_cycle(
         registry, proposal, verdict, ReceiptLedger(),
         signed_approval=signed, identity_registry=identities,
-        approver_keypair=agent)
+        approver_keypair=agent,
+        expected_genesis_fingerprint=human.fingerprint)
     artifact = load_cycle_artifact(path)
     assert artifact["approval"]["approver_fingerprint"] == \
         agent.fingerprint
-    result = verify_cycle_artifact(artifact, registry,
-                                   identity_registry=identities)
+    assert artifact["approval"]["approval_anchoring"] == \
+        "identity-anchored"
+    result = verify_cycle_artifact(
+        artifact, registry, identity_registry=identities,
+        expected_genesis_fingerprint=human.fingerprint)
     assert result["status"] == "PASS", result["checks"]
     # Tampered approval in the artifact fails verification.
     artifact["approval"]["signed_approval"] = dict(
@@ -863,14 +868,14 @@ def test_m5_ledger_identity_default_and_legacy_labelling(reg):
     legacy.append(_verdict())
     assert legacy.receipt_provenance(1) == "legacy-hmac"
     assert ReceiptLedger().append(_verdict()).seq == 1
-    # Identity path labelled identity; loaded receipts unverified.
+    # Identity path labelled with its anchoring (never plain
+    # "identity"); loaded receipts unverified.
     verdict = _verdict()
     sign_verdict_identity(
         verdict, agent, "agent-1",
         timestamp=datetime.now(timezone.utc).isoformat())
-    verdict.signature = ""
     ledger.append(verdict, signer_keypair=agent)
-    assert ledger.receipt_provenance(1) == "identity"
+    assert ledger.receipt_provenance(1) == "identity-unanchored"
     restored = ReceiptLedger.from_jsonl(ledger.to_jsonl())
     assert restored.provenance == ["unverified-loaded"]
 

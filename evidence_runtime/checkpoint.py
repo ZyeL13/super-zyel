@@ -490,6 +490,9 @@ def create_checkpoint(stores: dict[str, list[dict] | None], *, seq: int,
                       signer_keypair: KeyPair | None = None,
                       signer_id: str | None = None,
                       identity_registry=None,
+                      expected_registry_anchor=None,
+                      expected_genesis_fingerprint: str | None = None,
+                      accept_unanchored_identity: bool = False,
                       retire_stores=(),
                       rotation_prev_keypair: KeyPair | None = None,
                       created_at: str | None = None) -> dict:
@@ -498,13 +501,27 @@ def create_checkpoint(stores: dict[str, list[dict] | None], *, seq: int,
     registry is supplied the signer must be a registered identity
     whose current key matches and who holds the checkpoint_sign
     scope (directly or by delegation is NOT accepted here:
-    checkpoint signing is a direct-scope act, documented).
+    checkpoint signing is a direct-scope act, documented). Pin
+    that registry with expected_registry_anchor /
+    expected_genesis_fingerprint (or constructor pins): an
+    unpinned registry's grants are asserted by whoever wrote the
+    file, so signing under its authority is refused by default
+    (audit eca06e3 N1); accept_unanchored_identity=True is the
+    explicit opt-in, and the resulting checkpoint still only
+    earns verifier anchoring via fingerprint/previous pinning.
 
     Coverage may shrink vs ``prev_checkpoint`` only via
     ``retire_stores`` (recorded, signed, in the checkpoint). A signer
     change vs a signed prev checkpoint requires
     ``rotation_prev_keypair`` (the previous signer's key) to sign a
-    rotation statement authorizing the new fingerprint."""
+    rotation statement authorizing the new fingerprint.
+
+    Self-consistency (audit eca06e3 N4): before returning, the
+    checkpoint is packaged with the very stores it commits to and
+    run through verify_bundle (signer pinned to itself, prev
+    checkpoint supplied as trusted). Anything the verifier would
+    FAIL -- added store vs prev, truncated/rewritten prefix,
+    absurd timestamp -- is refused here instead of minted."""
     if not isinstance(stores, dict) or not stores \
             or len(stores) > MAX_STORES:
         raise ValueError("stores must be a non-empty dict within caps")
@@ -583,6 +600,23 @@ def create_checkpoint(stores: dict[str, list[dict] | None], *, seq: int,
             raise ValueError("signer_id required when signing")
         fp = signer_keypair.fingerprint
         if identity_registry is not None:
+            identity_registry.check_expected()
+            if expected_registry_anchor is not None or \
+                    expected_genesis_fingerprint is not None:
+                identity_registry.check_expected(
+                    expected_anchor=expected_registry_anchor,
+                    expected_genesis_fingerprint=
+                    expected_genesis_fingerprint)
+            if not identity_registry.anchored(
+                    expected_anchor=expected_registry_anchor,
+                    expected_genesis_fingerprint=
+                    expected_genesis_fingerprint) and \
+                    not accept_unanchored_identity:
+                raise ValueError(
+                    "checkpoint signing against an unpinned "
+                    "identity registry refused: pin the genesis "
+                    "fingerprint or a registry anchor, or pass "
+                    "accept_unanchored_identity=True")
             identity = identity_registry.get(signer_id)
             if identity is None or identity.status != "active":
                 raise ValueError(
@@ -599,6 +633,20 @@ def create_checkpoint(stores: dict[str, list[dict] | None], *, seq: int,
         raise ValueError(
             "identity_registry supplied but no signer keypair: "
             "refusing to silently emit an unsigned checkpoint")
+    elif signer_id is not None:
+        raise ValueError(
+            "signer_id supplied without a signer keypair: "
+            "refusing to silently drop the claimed signer")
+    if type(accept_unanchored_identity) is not bool:
+        raise ValueError(
+            "accept_unanchored_identity must be a bool")
+    if identity_registry is None and (
+            expected_registry_anchor is not None
+            or expected_genesis_fingerprint is not None
+            or accept_unanchored_identity):
+        raise ValueError(
+            "identity options supplied without an identity "
+            "registry")
     rotation = None
     prev_signer = prev_checkpoint["signer"] \
         if prev_checkpoint is not None else None
@@ -638,6 +686,27 @@ def create_checkpoint(stores: dict[str, list[dict] | None], *, seq: int,
     cp["hash"] = checkpoint_hash(cp)
     if signer_keypair is not None:
         cp["signature"] = signer_keypair.sign(_signing_bytes(cp)).hex()
+    # N4: never mint a checkpoint our own verifier FAILs. Package
+    # it with the stores it commits to and verify with the
+    # strongest anchor available at creation (own fingerprint
+    # pinned, prev checkpoint trusted). PASS-UNANCHORED here is
+    # fine (unsigned, or seq>1 continuity the creator cannot
+    # anchor for a future verifier); FAIL is refused.
+    bundle = build_bundle(cp, stores,
+                          previous_checkpoint=prev_checkpoint)
+    result = verify_bundle(
+        bundle,
+        expected_fingerprint=signer["fingerprint"] if signer
+        else None,
+        previous_checkpoint=prev_checkpoint,
+        require_signed=signer is not None)
+    if result["status"] == "FAIL":
+        failed = [f"{c['name']}: {c['detail']}"
+                  for c in result["checks"]
+                  if c["status"] == "fail"]
+        raise ValueError(
+            "refusing to mint a checkpoint its own verifier "
+            f"FAILs: {failed}")
     return cp
 
 
@@ -1388,6 +1457,26 @@ def load_bundle(path: str | Path) -> dict:
     return bundle
 
 
+def load_checkpoint(path: str | Path) -> dict:
+    """Load a checkpoint JSON file strictly (audit eca06e3 N3):
+    duplicate keys, non-JSON constants, and absurd nesting are
+    ValueError, never last-wins or an uncaught RecursionError.
+    Shape itself is the verifier's job, so a well-formed-JSON but
+    wrong-shape checkpoint loads and verify_bundle FAILs it."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(
+            "checkpoint path must be a real file (symlink refused)")
+    data = path.read_bytes()
+    if len(data) > MAX_BUNDLE_BYTES:
+        raise ValueError("checkpoint exceeds size cap")
+    checkpoint = _strict_json_clean(data, "checkpoint")
+    structure_error = _json_structure_error(checkpoint)
+    if structure_error:
+        raise ValueError(f"checkpoint {structure_error}")
+    return checkpoint
+
+
 def load_jsonl_records(path: str | Path) -> list[dict]:
     path = Path(path)
     if path.is_symlink() or not path.is_file():
@@ -1495,6 +1584,9 @@ def checkpoint_workspace(root: str | Path, *, seq: int,
                          signer_keypair: KeyPair | None = None,
                          signer_id: str | None = None,
                          identity_registry=None,
+                         expected_registry_anchor=None,
+                         expected_genesis_fingerprint: str | None = None,
+                         accept_unanchored_identity: bool = False,
                          expected_stores=None,
                          retire_stores=(),
                          rotation_prev_keypair: KeyPair | None = None,
@@ -1509,6 +1601,9 @@ def checkpoint_workspace(root: str | Path, *, seq: int,
         stores, seq=seq, prev_checkpoint=prev_checkpoint,
         signer_keypair=signer_keypair, signer_id=signer_id,
         identity_registry=identity_registry,
+        expected_registry_anchor=expected_registry_anchor,
+        expected_genesis_fingerprint=expected_genesis_fingerprint,
+        accept_unanchored_identity=accept_unanchored_identity,
         retire_stores=retire_stores,
         rotation_prev_keypair=rotation_prev_keypair,
         created_at=created_at)

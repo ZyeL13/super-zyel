@@ -133,7 +133,11 @@ def verdict_signature_valid(verdict: Verdict) -> bool:
 
 
 def strict_json(blob: bytes):
-    """Parse JSON strictly: duplicate keys / NaN / Infinity rejected."""
+    """Parse JSON strictly: duplicate keys / NaN / Infinity rejected.
+
+    Fail-closed on adversarial nesting too: a deeply nested document
+    raises ValueError, never an uncaught RecursionError, so every
+    caller that handles malformed JSON handles this."""
     def no_dupes(pairs):
         obj = {}
         for key, value in pairs:
@@ -145,9 +149,17 @@ def strict_json(blob: bytes):
     def no_constants(name):
         raise ValueError(f"non-JSON constant in evidence: {name}")
 
-    return json.loads(blob.decode("utf-8"),
-                      object_pairs_hook=no_dupes,
-                      parse_constant=no_constants)
+    if isinstance(blob, str):
+        text = blob
+    elif isinstance(blob, (bytes, bytearray)):
+        text = bytes(blob).decode("utf-8")
+    else:
+        raise ValueError("strict_json needs bytes or str")
+    try:
+        return json.loads(text, object_pairs_hook=no_dupes,
+                          parse_constant=no_constants)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply") from None
 
 
 def _is_int(value) -> bool:

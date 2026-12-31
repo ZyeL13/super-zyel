@@ -125,8 +125,11 @@ today and is tested: deterministic fail-closed gate, three verdicts,
 hash-chained receipts, human approval for self-modification, no LLM in
 the verdict path. Evidence content is schema-validated per kind (a
 failed test report or a BLOCK witness report is not evidence for the
-opposite claim), verdicts are HMAC-signed by the gate so the ledger
-refuses verdict objects from anywhere else, and eval suites are
+opposite claim), verdicts are HMAC-signed by the gate and the ledger
+records provenance per receipt (gate-produced vs signer-minted vs
+legacy, anchored vs unanchored; identity-only verdicts are refused
+unless explicitly allowed under a signer-minted label), and eval
+suites are
 compute-bounded (catastrophic regex shapes are refused at parse time,
 since Python's ``re`` has no timeout). Everything above is built
 outward from this layer, never instead of it.
@@ -188,9 +191,18 @@ Original data stays off-chain, encrypted, access-controlled.
    non-escalating delegation whose full chain is re-validated at
    every use. Signed skill-apply approval and identity-signed
    verdicts are wired into the cycle artifact and the ledger
-   (identity-required by default wherever a registry exists;
-   registry consumers can pin the genesis fingerprint/anchor);
-   the boolean approval and HMAC paths remain as labelled legacy
+   (identity-required by default wherever a registry exists).
+   Anchoring is always stated, never implied: results against a
+   registry pinned by genesis fingerprint/anchor are
+   identity-anchored, against an unpinned registry
+   identity-unanchored; signed apply against an unpinned
+   registry is refused unless explicitly accepted under that
+   label, and cycle verification earns plain PASS only when
+   anchored (PASS-UNANCHORED / PASS-LEGACY otherwise, distinct
+   non-success statuses). A granted verdict_sign holder signing
+   a verdict the gate never produced is signer-minted: refused
+   by default, labelled when explicitly allowed. The boolean
+   approval and HMAC paths remain as labelled legacy
    attestation, and a signed approval checked without a registry
    is UNVERIFIED, never a pass.
    A signature proves who approved what; it never proves the
@@ -209,7 +221,8 @@ Original data stays off-chain, encrypted, access-controlled.
    non-success status. Against an anchor, tamper, truncation,
    dropped stores, prefix rewrite, forged signature, signer
    change without rotation proof, and checkpoint replay all
-   FAIL. A hash
+   FAIL; creation itself refuses to mint a checkpoint its own
+   verifier would FAIL. A hash
    anchored anywhere does not by itself prove the ledger is
    complete, and without external publication an operator can
    still withhold or wholesale-replace a checkpoint; that is

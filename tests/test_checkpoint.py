@@ -58,6 +58,8 @@ def stores():
 
 def signed_cp(stores, signer, seq=1, prev=None, **kw):
     registry, keypair = signer
+    kw.setdefault("expected_genesis_fingerprint",
+                  keypair.fingerprint)
     return create_checkpoint(
         stores, seq=seq, prev_checkpoint=prev,
         signer_keypair=keypair, signer_id="operator",
@@ -182,13 +184,17 @@ def test_signer_scope_and_registry_enforced(stores, tmp_path):
     with pytest.raises(ValueError, match="checkpoint_sign"):
         create_checkpoint(stores, seq=1, signer_keypair=keypair,
                           signer_id="agent",
-                          identity_registry=registry, created_at=NOW)
+                          identity_registry=registry,
+                          expected_genesis_fingerprint=
+                          admin.fingerprint, created_at=NOW)
     # An admin grant of the scope makes it effective.
     registry.grant("admin", admin, "agent", ["checkpoint_sign"],
                    timestamp=NOW)
     cp = create_checkpoint(stores, seq=1, signer_keypair=keypair,
                            signer_id="agent",
-                           identity_registry=registry, created_at=NOW)
+                           identity_registry=registry,
+                           expected_genesis_fingerprint=
+                           admin.fingerprint, created_at=NOW)
     assert cp["signer"]["identity_id"] == "agent"
     with pytest.raises(ValueError, match="unsigned"):
         create_checkpoint(stores, seq=1, identity_registry=registry,
@@ -302,7 +308,14 @@ def test_retirement_create_side_validation(stores, signer):
 
 def test_added_store_vs_trusted_prev_fails(stores, signer):
     cp1 = signed_cp({"receipts": stores["receipts"]}, signer)
-    cp2 = signed_cp(stores, signer, seq=2, prev=cp1)
+    # N4: creation refuses to mint what its verifier would FAIL.
+    with pytest.raises(ValueError, match="own verifier FAILs"):
+        signed_cp(stores, signer, seq=2, prev=cp1)
+    # A hand-crafted/resigned equivalent still FAILs verification.
+    cp2 = signed_cp(stores, signer)
+    cp2["seq"] = 2
+    cp2["prev_checkpoint_hash"] = cp1["hash"]
+    cp2 = resign(cp2, signer[1])
     bundle = build_bundle(cp2, stores, previous_checkpoint=cp1)
     assert verify_bundle(
         bundle, previous_checkpoint=cp1)["status"] == "FAIL"
@@ -313,7 +326,12 @@ def test_truncation_vs_previous_checkpoint_fails(stores, signer):
     cp1 = signed_cp(stores, signer)
     truncated = {"receipts": stores["receipts"][:1],
                  "memory": stores["memory"]}
-    cp2 = signed_cp(truncated, signer, seq=2, prev=cp1)
+    with pytest.raises(ValueError, match="own verifier FAILs"):
+        signed_cp(truncated, signer, seq=2, prev=cp1)
+    cp2 = signed_cp(truncated, signer)
+    cp2["seq"] = 2
+    cp2["prev_checkpoint_hash"] = cp1["hash"]
+    cp2 = resign(cp2, signer[1])
     bundle = build_bundle(cp2, truncated, previous_checkpoint=cp1)
     assert verify_bundle(
         bundle, previous_checkpoint=cp1)["status"] == "FAIL"
@@ -323,7 +341,12 @@ def test_rewrite_prefix_vs_previous_fails(stores, signer):
     cp1 = signed_cp(stores, signer)
     rewritten = {"receipts": records("receipts", ["a", "B", "c", "d"]),
                  "memory": stores["memory"]}
-    cp2 = signed_cp(rewritten, signer, seq=2, prev=cp1)
+    with pytest.raises(ValueError, match="own verifier FAILs"):
+        signed_cp(rewritten, signer, seq=2, prev=cp1)
+    cp2 = signed_cp(rewritten, signer)
+    cp2["seq"] = 2
+    cp2["prev_checkpoint_hash"] = cp1["hash"]
+    cp2 = resign(cp2, signer[1])
     for proof_indices in (None, {"receipts": [3]}):
         bundle = build_bundle(cp2, rewritten,
                               previous_checkpoint=cp1,
@@ -687,7 +710,12 @@ def test_store_deleted_then_absent_vs_prev_fails(stores, signer):
     # length drop vs trusted prev fails (not a clean PASS).
     cp1 = signed_cp(stores, signer)
     deleted = {"receipts": stores["receipts"], "memory": None}
-    cp2 = signed_cp(deleted, signer, seq=2, prev=cp1)
+    with pytest.raises(ValueError, match="own verifier FAILs"):
+        signed_cp(deleted, signer, seq=2, prev=cp1)
+    cp2 = signed_cp(deleted, signer)
+    cp2["seq"] = 2
+    cp2["prev_checkpoint_hash"] = cp1["hash"]
+    cp2 = resign(cp2, signer[1])
     bundle = build_bundle(cp2, deleted, previous_checkpoint=cp1)
     result = verify_bundle(bundle, previous_checkpoint=cp1)
     assert result["status"] == "FAIL"
@@ -860,6 +888,7 @@ def test_workspace_collection_and_checkpoint(tmp_path, signer):
     cp, stores = checkpoint_workspace(
         tmp_path, seq=1, signer_keypair=keypair,
         signer_id="operator", identity_registry=registry,
+        expected_genesis_fingerprint=keypair.fingerprint,
         created_at=NOW)
     assert cp["stores"]["planning"]["absent"] is True
     assert set(cp["coverage"]) == set(collected)

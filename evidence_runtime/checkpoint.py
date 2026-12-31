@@ -1981,6 +1981,8 @@ WORKSPACE_STORES = {
     "planning": "plans.jsonl",
     "identity": "identities.jsonl",
     "skill_receipts": "skills/receipts.jsonl",
+    "working_memory": "working_memory.jsonl",
+    "calibration": "calibration.jsonl",
 }
 KNOWN_WORKSPACE_STORES = tuple(WORKSPACE_STORES) + ("cycles",)
 

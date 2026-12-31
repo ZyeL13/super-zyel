@@ -27,6 +27,8 @@ python3 -m evidence_runtime               # demo klaim + gate + receipt
 python3 -m evidence_runtime improve-demo  # demo loop self-improvement
 python3 -m evidence_runtime eval          # jalanin eval suite skill
 python3 -m evidence_runtime memory-demo   # demo memori semantik
+python3 -m evidence_runtime working-demo  # demo working memory
+python3 -m evidence_runtime calibration-demo # demo kalibrasi confidence
 python3 -m evidence_runtime plan-demo     # demo plan-as-claims
 python3 -m evidence_runtime identity-demo # demo identitas kriptografis
 python3 -m evidence_runtime checkpoint-demo # demo checkpoint + proof bundle
@@ -34,7 +36,7 @@ python3 -m evidence_runtime anchor-demo   # demo anchor hash checkpoint ke Solan
 python3 -m evidence_runtime verify-bundle <bundle.json> --fingerprint <fp> # verifikasi bundle, ter-anchor
 python3 -m evidence_runtime verify-bundle <bundle.json> --anchor-pubkey <b58> # verifikasi lawan anchor on-chain devnet
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
-python3 -m pytest                         # 492 tes
+python3 -m pytest                         # 512 tes
 ```
 
 Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
@@ -60,6 +62,14 @@ Sama galaknya. Super-zyel sekarang punya memori semantik, tapi isinya bukan fakt
 Yang paling gue suka: kalau dua fakta terpercaya saling bertabrakan, nggak ada yang diam-diam menang. Dua-duanya disimpan, dua-duanya ditandai contested, dan query terpercaya nggak mengembalikan satu pun sampai konfliknya diselesaikan secara eksplisit lewat supersede yang juga harus bawa bukti dan alasan. Fakta lama yang digantikan tetap ada di store, ditandai superseded, nggak pernah dihapus. Dan setiap hasil query selalu bawa provenance-nya: sumbernya siapa, buktinya apa, verdict dan receipt-nya mana. Nggak ada API yang ngasih nilai doang tanpa asal-usulnya. Confidence juga dihitung dari bukti dan koroborasi sumber berbeda, bukan dikarang yang ngaku; varian ejaan sumber yang sama nggak dihitung berkali-kali, dan fakta yang sudah digantikan confidence-nya dikunci rendah. Pas store dimuat ulang, setiap record diturunkan ulang semantiknya, jadi record karangan yang rantainya rapi tapi isinya mustahil (koroborasi nilai lain, supersede tanpa bukti) gagal dimuat, bukan ikut dihitung.
 
 Batas jujurnya tetap sama kayak bagian lain: provenance membuktikan siapa yang ngaku dan bukti apa yang dia bawa, bukan membuktikan faktanya benar. Bukti karangan yang bentuknya rapi masih bisa lolos skema, dan deteksi konfliknya masih pencocokan subjek+predikat persis, belum ada pemahaman bahasa. Itu gue tulis apa adanya, bukan gue tutup-tutupi.
+
+## Terus working memory sama kalibrasinya gimana?
+
+Working memory itu meja kerja kecilnya: goal, hipotesis, observasi, pertanyaan terbuka, keputusan yang pending. Kapasitasnya dibatasi keras, default 64 item. Kalau penuh, item kedaluwarsa dibuang duluan, terus yang prioritasnya paling rendah dan paling tua, dan pembuangannya tercatat sebagai event, nggak pernah diam-diam. Hipotesis yang saling bertabrakan boleh hidup berdampingan, dilabeli hipotesis apa adanya. Yang penting: item di working memory itu bukan fakta dan nggak dapat kredit fakta sama sekali. Dia baru jadi fakta semantik kalau dipromosikan lewat gate yang sama dengan bukti, tanpa bukti hasilnya unverified dan itemnya tetap di meja. Snapshot-nya juga nggak pernah ngasih konten telanjang, selalu sama sumber, umur, expiry, prioritas, dan link-nya.
+
+Kalibrasi itu sisi sebaliknya: confidence yang dinyatakan dicatat sebelum hasilnya ketahuan, terus hasilnya cuma bisa diresolusi lewat gate dengan bukti. Dari pasangan itu dihitung Brier score, reliability bins, dan ECE. Contoh demonya sengaja dibuat overconfident: 25 prediksi confidence 0,9, yang bener cuma 10, hasilnya Brier 0,49 dan ECE 0,5. Di bawah 20 prediksi teresolusi statusnya `INSUFFICIENT` dan nggak ada angka kalibrasi yang diklaim, karena kalibrasi dari segelintir hasil itu cuma gaya-gayaan. Saran penyesuaian per bin dilaporkan berlabel `suggestion_not_applied`, nggak pernah diterapkan otomatis ke confidence fakta. Confidence fakta semantik juga bisa didaftarkan jadi prediksi pas fakta masuk, dan supersede belakangan meresolusinya jadi salah, tetap lewat gate.
+
+Batas jujurnya: working memory ini store eksplisit, bukan mekanisme atensi, dia nggak mutusin apa yang pantas diperhatikan. Kalibrasi mengukur confidence lawan hasil yang tercatat, bukti hasil tetap kena celah H4 yang sama, dan yang cuma mendaftarkan prediksi gampang bakal kelihatan terkalibrasi bagus di sampel bias yang nggak bisa dideteksi store ini.
 
 ## Terus rencananya gimana?
 

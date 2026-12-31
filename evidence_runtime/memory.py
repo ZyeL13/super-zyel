@@ -2,7 +2,8 @@
 
 Memory architecture, third of four (ARCHITECTURE.md): episodic is the
 receipt ledger, procedural is the skills registry, semantic is this
-store, working memory is still absent.
+store, working is the bounded working set in
+working_memory.py.
 
 A memory entry is a fact CLAIM, never a bare fact. Asserting
 (subject, predicate, value) files a ``fact_asserted`` claim with the

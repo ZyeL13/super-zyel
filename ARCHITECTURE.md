@@ -69,7 +69,7 @@ that replays or fails load. Missing, plainly: autonomous plan
 generation, replanning intelligence, conditional/looping plans (DAG
 only), and outcome evaluation beyond step verdicts.
 
-### 5. Memory architecture — EMBRYO (3 of 4)
+### 5. Memory architecture — EMBRYO (4 of 4)
 
 - **Episodic** — present: the hash-chained receipt ledger is an
   append-only, tamper-evident record of what was claimed, proven, and
@@ -94,8 +94,17 @@ only), and outcome evaluation beyond step verdicts.
   (the H4 producer-authenticity gap applies); conflict detection is
   exact subject+predicate only, no NLP entailment; evidence kinds
   are the gate's recognised kinds, no generic document kind yet.
-- **Working** — absent as a component: context is whatever the host
-  agent holds. A bounded, explicit working-memory format is future work.
+- **Working** — embryo: `evidence_runtime/working_memory.py` is a
+  bounded explicit working set (goals, hypotheses, observations,
+  open questions, pending decisions; default capacity 64) over the
+  same hash-chained event log shape. Eviction and expiry are
+  recorded events, never silent; contradictory hypotheses coexist
+  labelled; snapshot always carries provenance/age/expiry. Working
+  items are not facts and earn zero fact credit: promotion goes
+  through semantic memory's gate with evidence or stays
+  unverified. Limits, plainly: an explicit store, not an attention
+  mechanism; nothing decides salience or binds items to a context
+  window.
 
 ### 6. Metacognition — EMBRYO, and the differentiator
 
@@ -105,9 +114,17 @@ this runtime has a first-class verdict for calibrated ignorance:
 `ACCEPTED`, objections must reference evidence to be admitted, and
 disputes are capped and recorded. Semantic memory adds exact
 subject+predicate contradiction detection (contested facts, derived
-confidence) in miniature. Missing: numeric confidence calibration
-against outcomes, contradiction detection beyond exact matching, and
-self-critique that feeds the learning loop automatically.
+confidence) in miniature. Numeric calibration now exists in
+embryo (`evidence_runtime/calibration.py`): predictions recorded
+with stated confidence before outcomes are known, outcomes resolved
+only through the gate with evidence, Brier/reliability-bins/ECE
+derived from the recorded pairs, INSUFFICIENT below 20 resolved
+with no score claimed, per-bin suggestion labelled
+suggestion_not_applied and never auto-applied. Fact confidence can
+register as a prediction and supersede resolves it false. Missing:
+contradiction detection beyond exact matching, self-critique that
+feeds the learning loop automatically, and any defence against
+selection bias in which predictions get registered.
 
 ### 7. Grounded agency — EMBRYO
 

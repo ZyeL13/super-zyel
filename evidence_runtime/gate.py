@@ -19,6 +19,8 @@ never lowers the bar:
                          (semantic memory entry; see memory.py)
     plan_completed    -> plan_report
                          (plan-as-claims completion; see planning.py)
+    forecast_outcome  -> at least one recognised evidence kind
+                         (prediction resolution; see calibration.py)
 
 Evidence CONTENT is schema-validated per kind, not just attached.
 Semantically empty evidence (``b"{}"``, ``b"pass"``, a failed test
@@ -82,12 +84,14 @@ CANONICAL_REQUIRED_EVIDENCE: dict[str, tuple[str, ...]] = {
     "skill_improvement": ("eval_report",),
     "fact_asserted": (),
     "plan_completed": ("plan_report",),
+    "forecast_outcome": (),
 }
 
 # Claim types whose canonical bar is "at least one recognised
 # evidence kind" rather than a fixed kind list. The claimant still
 # cannot lower it to zero or invent kinds.
-ANY_EVIDENCE_CLAIM_TYPES = frozenset({"action_done", "fact_asserted"})
+ANY_EVIDENCE_CLAIM_TYPES = frozenset(
+    {"action_done", "fact_asserted", "forecast_outcome"})
 
 RECOGNISED_EVIDENCE_KINDS = frozenset({
     "commit", "test_report", "eval_report", "market_snapshot",

@@ -5,6 +5,8 @@
     python3 -m evidence_runtime improve-demo  # skill patch loop
     python3 -m evidence_runtime eval          # registered suites
     python3 -m evidence_runtime memory-demo   # semantic memory loop
+    python3 -m evidence_runtime working-demo  # working memory loop
+    python3 -m evidence_runtime calibration-demo # confidence calibration loop
     python3 -m evidence_runtime plan-demo     # plan-as-claims loop
     python3 -m evidence_runtime identity-demo # cryptographic identity loop
     python3 -m evidence_runtime checkpoint-demo # verifiable ledger loop
@@ -35,7 +37,9 @@ from .gate import evaluate
 from .identity import (CTX_APPROVAL, IdentityRegistry, KeyPair,
                        make_skill_approval, sign_verdict_identity)
 from .ledger import ReceiptLedger
+from .calibration import CalibrationStore
 from .memory import SemanticMemory
+from .working_memory import WorkingMemory
 from .planning import Planner
 from .solana_anchor import (DEVNET_GENESIS_HASH, DEVNET_RPC,
                             MIN_ANCHOR_BALANCE_LAMPORTS,
@@ -369,6 +373,122 @@ def run_memory_demo(out=print) -> int:
         out(f"[5] store chain valid: {ok} "
             f"(anchor length={anchor[0]}, head={anchor[1][:16]}...; "
             f"reloaded from disk)")
+        return 0 if ok else 1
+
+
+
+def run_working_demo(out=print) -> int:
+    """Working memory on a scratch store: bounded set, contradictory
+    hypotheses coexist, capacity eviction is recorded, expiry is
+    swept, and promotion to semantic memory earns nothing without
+    evidence and resolves only through the gate."""
+    commit = b"9f2c4a1b8e7d6c5a4b3a291807f6e5d4c3b2a190"
+    with tempfile.TemporaryDirectory() as tmp:
+        working = WorkingMemory(Path(tmp) / "working.jsonl", capacity=3)
+        memory = SemanticMemory(Path(tmp) / "memory.jsonl")
+        goal = working.add(
+            "goal", "ship working memory", source="operator",
+            priority=80, created_at=T0)
+        working.add("hypothesis", "cache is the bottleneck",
+                    source="agent", priority=10, created_at=T0)
+        working.add("hypothesis", "cache is fine, disk is slow",
+                    source="agent", priority=60, created_at=T0)
+        snap = working.snapshot(now=T0)
+        out(f"[1] working set holds {len(snap)} items incl. "
+            f"contradictory hypotheses: "
+            f"{[(i.kind, i.priority) for i in snap]}")
+        assert len(snap) == 3
+        # Capacity: a fourth item evicts the lowest priority, and
+        # the eviction is an auditable event, never silent.
+        working.add("open_question", "which disk metric settles it?",
+                    source="agent", priority=70, created_at=T0)
+        evicted = [r for r in working.audit_trail()
+                   if r["event"] == "evict"]
+        out(f"[2] capacity 3 exceeded: evicted "
+            f"{[r['item_id'] for r in evicted]} (recorded, "
+            f"reason={evicted[0]['reason']})")
+        assert len(evicted) == 1
+        # Promotion without evidence earns zero fact credit.
+        hyp = [i for i in working.snapshot(now=T0)
+               if i.kind == "hypothesis"][0]
+        bare = working.promote(
+            hyp.id, memory, "disk", "bottleneck", "slow",
+            source="agent", at=T0)
+        out(f"[3] promote {hyp.id} without evidence: "
+            f"{bare.outcome.value} -> {bare.status}; item stays "
+            f"{working.get(hyp.id, now=T0).status}")
+        assert bare.status == "unverified"
+        # With evidence the gate accepts and the item resolves.
+        ev = EvidenceRef.from_bytes(
+            id="gh:commit", kind="commit",
+            source="github:ZyeL13/super-zyel", data=commit,
+            captured_at=T0)
+        promoted = working.promote(
+            hyp.id, memory, "disk", "bottleneck", "slow",
+            source="agent", evidence=[ev],
+            evidence_data={"gh:commit": commit}, at=T0)
+        out(f"[4] promote with evidence: {promoted.outcome.value} "
+            f"-> {promoted.status} fact {promoted.fact.id}; item "
+            f"{working.get(hyp.id, now=T0).status}")
+        assert promoted.status == "trusted"
+        # Expiry: due items leave the snapshot and sweep records it.
+        working.add("observation", "temporary metric", source="agent",
+                    priority=50, created_at=T0,
+                    expires_at="2026-12-29T01:00:00+00:00")
+        later = "2026-12-29T02:00:00+00:00"
+        snap = working.snapshot(now=later)
+        swept = working.sweep(actor="agent", at=later)
+        out(f"[5] after expiry snapshot={[i.id for i in snap]} "
+            f"swept={[i.id for i in swept]} goal kept: "
+            f"{goal.id in [i.id for i in snap]}")
+        ok = working.verify_chain(anchor=working.anchor())
+        out(f"[6] working chain valid: {ok} "
+            f"(anchor length={working.anchor()[0]})")
+        return 0 if ok else 1
+
+
+def run_calibration_demo(out=print) -> int:
+    """Confidence calibration on a scratch store: 25 predictions at
+    0.9 confidence, only 10 come true -- overconfidence is measured,
+    not vibes. Below the minimum-n the report refuses to claim."""
+    blob = b'{"passed": 25, "failed": 0, "total": 25}'
+    with tempfile.TemporaryDirectory() as tmp:
+        store = CalibrationStore(Path(tmp) / "calibration.jsonl")
+        ids = []
+        for i in range(25):
+            ids.append(store.register_prediction(
+                f"deploy {i} succeeds", 0.9, source="agent",
+                created_at=T0).id)
+        early = store.report()
+        out(f"[1] before outcomes: status={early.status} "
+            f"resolved={early.resolved} unresolved="
+            f"{early.unresolved} brier={early.brier}")
+        assert early.status == "INSUFFICIENT" and early.brier is None
+        later = "2026-12-29T01:00:00+00:00"
+        for i, pid in enumerate(ids):
+            ev = EvidenceRef.from_bytes(
+                id=f"ci:{i}", kind="test_report", source="ci",
+                data=blob, captured_at=later)
+            result = store.resolve(
+                pid, i < 10, source="resolver", evidence=[ev],
+                evidence_data={f"ci:{i}": blob}, resolved_at=later)
+            assert result.status == "resolved"
+        report = store.report()
+        top = report.bins[-1]
+        out(f"[2] 25 predictions at 0.9, 10 true: "
+            f"status={report.status} brier={report.brier} "
+            f"ece={report.ece}")
+        out(f"    bin [{top['lo']}, {top['hi']}): count="
+            f"{top['count']} mean_predicted={top['mean_predicted']} "
+            f"observed={top['observed_frequency']} "
+            f"gap={top['gap']}")
+        out(f"    suggestion ({report.suggestion['label']}): "
+            f"suggested confidence for the 0.9 bin = "
+            f"{report.suggestion['bins'][-1]['suggested_confidence']}")
+        assert report.brier == 0.49 and report.ece == 0.5
+        ok = store.verify_chain(anchor=store.anchor())
+        out(f"[3] calibration chain valid: {ok} "
+            f"(anchor length={store.anchor()[0]})")
         return 0 if ok else 1
 
 
@@ -1048,6 +1168,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_eval()
     if argv == ["memory-demo"]:
         return run_memory_demo()
+    if argv == ["working-demo"]:
+        return run_working_demo()
+    if argv == ["calibration-demo"]:
+        return run_calibration_demo()
     if argv == ["plan-demo"]:
         return run_plan_demo()
     if argv == ["identity-demo"]:
@@ -1095,7 +1219,8 @@ def main(argv: list[str] | None = None) -> int:
     # Unknown commands and extra arguments are usage errors (exit
     # 2), never silently ignored.
     print("usage: python3 -m evidence_runtime "
-          "[demo|improve-demo|eval|memory-demo|plan-demo|"
+          "[demo|improve-demo|eval|memory-demo|working-demo|"
+          "calibration-demo|plan-demo|"
           "identity-demo|checkpoint-demo|"
           "anchor-demo [--key KEYFILE] [--rpc URL] [--airdrop]|"
           "verify-cycle <path> [--registry identities.jsonl] "

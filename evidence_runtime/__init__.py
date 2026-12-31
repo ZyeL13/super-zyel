@@ -22,7 +22,10 @@ from .identity import (CTX_APPROVAL, CTX_VERDICT, Identity,
                        make_skill_approval, make_signed_payload,
                        sign_verdict_identity)
 from .ledger import ReceiptLedger
+from .calibration import (CalibrationReport, CalibrationStore,
+                          Prediction, ResolveResult)
 from .memory import AssertResult, MemoryFact, SemanticMemory
+from .working_memory import WorkingItem, WorkingMemory
 from .planning import (ClaimStepResult, CompletionResult, Plan,
                        PlanState, Planner, Step, StepState,
                        validate_plan)
@@ -52,7 +55,9 @@ __all__ = ["CTX_APPROVAL", "CTX_VERDICT", "AnchorProvider", "Identity",
            "verify_bundle",
            "verify_inclusion", "consistency_proof",
            "verify_consistency", "verify_exit_code", "empty_root",
-           "IdentityRegistry", "KeyPair", "Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError", "ClaimStepResult", "CompletionResult", "MemoryFact", "Plan",
+           "IdentityRegistry", "KeyPair", "Action", "AssertResult", "BudgetPolicyEnforcer", "Check", "Claim", "Dispute", "EvalSuiteError", "ClaimStepResult", "CompletionResult", "CalibrationReport", "CalibrationStore", "MemoryFact",
+           "Plan", "Prediction", "ResolveResult", "WorkingItem",
+           "WorkingMemory",
            "PlanState", "Planner", "SemanticMemory", "Step",
            "StepState",
            "EvidenceProducer", "EvidenceRef", "MarketSnapshotProducer",

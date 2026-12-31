@@ -238,8 +238,19 @@ Original data stays off-chain, encrypted, access-controlled.
 3. **Verifiable ledger** (present, embryo). Signed checkpoints commit
    to a recorded coverage set of stores (each store's length, head
    hash, store-name-bound Merkle root, or an explicit absent
-   marker) and are themselves hash-chained; checkpointing is a
-   manual API/CLI act, not a runtime cadence. Proof bundles (full
+   marker) and are themselves hash-chained. Checkpointing now
+   has a cadence runner (`evidence_runtime/cadence.py`, closing
+   the long-carried M8 residual): a policy (every N records
+   and/or every T seconds, optional anchoring) invoked by an
+   external scheduler — a runner, not a daemon — with a
+   hash-chained run history, labelled heartbeat checkpoints on
+   time-due no-change ticks, pending-anchor retry that never
+   loses a checkpoint, crash reconciliation that adopts
+   checkpoint files the state never recorded instead of
+   minting duplicate seqs, and an ownership-token tick lock.
+   Cadence state is not itself a checkpointed store (it records
+   checkpoints; committing to it from inside one would be
+   circular). Proof bundles (full
    records, or Merkle inclusion proofs plus an RFC 6962
    consistency proof) verify from the bundle alone, but a plain
    PASS requires a trust anchor the verifier supplies (pinned
@@ -348,7 +359,11 @@ Original data stays off-chain, encrypted, access-controlled.
    a devnet anchor is proof of mechanism, not a durable
    record. Anchoring-key custody is the operator's (mode-0600
    file outside the repo). Checkpointing/anchoring cadence is
-   still manual, not a runtime schedule.
+   a policy runner invoked by an external scheduler
+   (`cadence.py`, phase 3 above), not a daemon: a workspace
+   nobody ticks does not checkpoint or anchor. Devnet anchor
+   cadence costs zero-value SOL; mainnet, if ever enabled,
+   would make each anchored checkpoint cost one memo fee.
 5. **Decentralized agent network.** Cross-agent verification,
    reputation, dispute, and agent economy. Only meaningful once the
    earlier phases are used by people other than the builder.

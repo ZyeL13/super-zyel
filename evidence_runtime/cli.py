@@ -10,6 +10,7 @@
     python3 -m evidence_runtime plan-demo     # plan-as-claims loop
     python3 -m evidence_runtime identity-demo # cryptographic identity loop
     python3 -m evidence_runtime checkpoint-demo # verifiable ledger loop
+    python3 -m evidence_runtime cadence-demo  # checkpoint+anchor cadence loop (mock anchor)
     python3 -m evidence_runtime anchor-demo [--key KEYFILE] [--rpc URL] [--airdrop] # Solana devnet anchor loop (network)
     python3 -m evidence_runtime verify-bundle <bundle.json> [--fingerprint FP] [--require-signed] [--previous CP.json] [--anchor-pubkey B58] [--anchor-genesis B58] [--anchor-cluster NAME] [--rpc URL]
     python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json [--registry identities.jsonl]
@@ -28,7 +29,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .adapters import BudgetPolicyEnforcer, StaticEvidenceProducer
-from .checkpoint import (build_bundle, create_checkpoint, export_bundle,
+from .cadence import CadencePolicy, CadenceRunner
+from .checkpoint import (build_bundle, checkpoint_workspace,
+                         create_checkpoint, export_bundle,
                          load_bundle, load_checkpoint, verify_bundle,
                          verify_exit_code)
 from .cycle import (apply_and_record_cycle, load_cycle_artifact,
@@ -854,6 +857,124 @@ def run_checkpoint_demo(out=print) -> int:
     return 0
 
 
+def run_cadence_demo(out=print) -> int:
+    """Checkpoint+anchor cadence on scratch state with a mock
+    anchor provider (no network, no funds): growth triggers, a
+    no-change tick skips, elapsed time mints a labelled
+    heartbeat, an anchor failure is recorded and retried next
+    tick without losing the checkpoint, and a restarted runner
+    reconciles a checkpoint file its state never recorded
+    instead of minting a duplicate seq."""
+    class MockAnchor:
+        def __init__(self):
+            self.calls: list[int] = []
+            self.fail_next = False
+
+        def publish(self, checkpoint):
+            self.calls.append(checkpoint["seq"])
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("mock anchor endpoint down")
+            return checkpoint["hash"]
+
+    base = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+    def at(seconds: int) -> datetime:
+        return base + timedelta(seconds=seconds)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        notes = ["claim A accepted", "claim B accepted"]
+
+        def write_receipts():
+            records = _demo_records("receipts", notes)
+            (root / "receipts.jsonl").write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n"
+                        for r in records))
+
+        write_receipts()
+        provider = MockAnchor()
+        operator = KeyPair.generate()
+        policy = CadencePolicy(every_n_records=3,
+                               every_seconds=3600, anchor=True)
+        runner = CadenceRunner(
+            root, policy, anchor_provider=provider,
+            signer_keypair=operator, signer_id="operator")
+
+        result = runner.tick(at(0))
+        out(f"[1] 2 records, policy every 3: {result.outcome} "
+            f"(growth={result.growth}, nothing minted)")
+        assert result.outcome == "skipped"
+
+        notes.append("claim C accepted")
+        write_receipts()
+        result = runner.tick(at(60))
+        out(f"[2] growth reaches 3: {result.outcome} "
+            f"seq={result.checkpoint_seq} "
+            f"anchor={result.anchor_status}")
+        assert result.outcome == "checkpointed" \
+            and result.checkpoint_seq == 1
+
+        result = runner.tick(at(120))
+        out(f"[3] no change, not due: {result.outcome} "
+            f"(seq still {result.checkpoint_seq})")
+        assert result.outcome == "skipped"
+
+        result = runner.tick(at(3660))
+        out(f"[4] 3600s since last checkpoint, no change: "
+            f"{result.outcome} seq={result.checkpoint_seq} "
+            f"(labelled heartbeat, anchor={result.anchor_status})")
+        assert result.outcome == "heartbeat" \
+            and result.checkpoint_seq == 2
+
+        notes += ["claim D accepted", "claim E accepted",
+                  "claim F accepted"]
+        write_receipts()
+        provider.fail_next = True
+        result = runner.tick(at(3720))
+        out(f"[5] growth due but anchor endpoint down: "
+            f"{result.outcome} seq={result.checkpoint_seq} "
+            f"(checkpoint kept, failure recorded)")
+        assert result.outcome == "checkpointed_anchor_failed" \
+            and result.checkpoint_seq == 3
+
+        result = runner.tick(at(3780))
+        out(f"[6] next tick retries the pending anchor: "
+            f"{result.outcome} seq={result.checkpoint_seq} "
+            f"anchor={result.anchor_status} (no new checkpoint)")
+        assert result.outcome == "anchor_retry" \
+            and result.checkpoint_seq == 3
+
+        # Crash shape: checkpoint file written, state event
+        # never saved. A fresh runner must adopt seq 4.
+        notes.append("claim G accepted")
+        write_receipts()
+        prev = load_checkpoint(
+            root / "checkpoints" / "checkpoint-000003.json")
+        orphan, _ = checkpoint_workspace(
+            root, seq=4, prev_checkpoint=prev,
+            signer_keypair=operator, signer_id="operator",
+            created_at=at(3840).isoformat())
+        (root / "checkpoints" / "checkpoint-000004.json").write_text(
+            canonical(orphan))
+        restarted = CadenceRunner(
+            root, policy, anchor_provider=provider,
+            signer_keypair=operator, signer_id="operator")
+        result = restarted.tick(at(3900))
+        out(f"[7] restart reconciles orphan checkpoint file: "
+            f"{result.outcome} seq={result.checkpoint_seq} "
+            f"anchor={result.anchor_status} "
+            f"(no duplicate seq minted)")
+        assert result.outcome == "reconciled" \
+            and result.checkpoint_seq == 4
+        assert provider.calls == [1, 2, 3, 3, 4], provider.calls
+        length, head = restarted.state_anchor()
+        out(f"[8] run history hash-chained: {length} runs, "
+            f"head={head[:16]}...; anchor calls per checkpoint "
+            f"exactly once, plus the one recorded failure retry")
+    return 0
+
+
 def _anchor_demo_checkpoint():
     """Deterministic demo checkpoint: fixed signer (public demo
     seed, labelled, holds no authority), fixed records/clock, so
@@ -1180,6 +1301,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_identity_demo()
     if argv == ["checkpoint-demo"]:
         return run_checkpoint_demo()
+    if argv == ["cadence-demo"]:
+        return run_cadence_demo()
     if argv and argv[0] == "anchor-demo":
         flags, ok = _parse_flags(
             argv[1:], {"--key", "--rpc"}, {"--airdrop"})
@@ -1223,7 +1346,7 @@ def main(argv: list[str] | None = None) -> int:
     print("usage: python3 -m evidence_runtime "
           "[demo|improve-demo|eval|memory-demo|working-demo|"
           "calibration-demo|plan-demo|"
-          "identity-demo|checkpoint-demo|"
+          "identity-demo|checkpoint-demo|cadence-demo|"
           "anchor-demo [--key KEYFILE] [--rpc URL] [--airdrop]|"
           "verify-cycle <path> [--registry identities.jsonl] "
           "[--genesis-fingerprint FP] [--anchor LEN:HEAD]|"

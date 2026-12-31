@@ -2,131 +2,562 @@
 
 ## No receipt, no claim.
 
-Pernah nggak, agent bilang "beres, bug-nya udah gue fix, tesnya hijau semua", terus pas dicek ternyata... nggak ada buktinya sama sekali? Commit-nya nggak ada, CI-nya nggak jalan, atau yang lebih parah, dia ngarang dengan penuh percaya diri.
+Every agent eventually says "done, fixed it, tests are green" — and
+sometimes there is no commit, no CI run, and no evidence behind the
+sentence at all. super-zyel is the layer that refuses to take that
+sentence on faith.
 
-Gue capek sama itu. Jadi gue bikin super-zyel.
+**super-zyel is an evidence-first agent runtime**: a deterministic,
+fail-closed gate that every claim has to pass, hash-chained receipts
+for every decision, memory that carries its provenance, a
+self-improvement loop that cannot apply its own patches without proof
+and human approval, cryptographic identity for who approved what, and
+a verifiable ledger whose checkpoints can be anchored on Solana
+(devnet today) so third parties can audit history without trusting
+the operator.
 
-Idenya sederhana banget sebenernya: **kalau agent ngaku sesuatu beres, dia harus bawa bukti.** Bukan cerita, bukan penjelasan meyakinkan, tapi bukti beneran yang bisa dicek ulang. Nggak ada bukti, ya nggak usah ngaku.
+The strategy in one line: **rent the brain, own everything around
+it.** The cognitive core is whichever LLM is plugged in; it is a
+commodity. What this project owns is the layer around it — memory,
+verification, evidence, permissions, audit, and a learning loop that
+cannot run without proof. No LLM sits in the verdict path, so swapping
+the model never changes what counts as proven.
 
-## Cara kerjanya
+## Honest status
 
-Setiap klaim agent masuk ke sebuah gate. Gate ini galak dan nggak bisa dinego:
+This is **not AGI** and does not claim to be. It is a verifiable
+autonomous system in embryo: the trust and safety layer is present
+and tested; memory (episodic, procedural, semantic, working),
+planning, metacognition, continual learning, and grounded agency are
+embryos; a cognitive architecture and a world model are absent and
+rented from the LLM. [ARCHITECTURE.md](ARCHITECTURE.md) maps each
+component with its honest status and the roadmap behind it.
 
-- Bukti lengkap dan semua check lolos, klaimnya **ACCEPTED**.
-- Ada bukti yang gagal atau ternyata dipalsukan, **REJECTED**. Selesai.
-- Buktinya kurang atau nggak bisa diverifikasi, **NEEDS_EVIDENCE**. Ini bagian favorit gue, karena kebanyakan agent nggak punya mode ini. Mereka nggak tahu, tapi tetap jawab seolah tahu. Di sini, nggak tahu itu jawaban yang sah.
+Everything below is implemented and covered by the test suite
+(579 tests passing, 1 live-devnet test skipped unless explicitly
+enabled). Where a mechanism has a known limit, the limit is stated
+next to the mechanism, not buried.
 
-Yang mutusin bukan LLM. Nggak ada model yang menilai "kayaknya ini bener deh" di jalur verdict. Semuanya deterministik: hash bukti dicek, check dihitung, selesai. LLM boleh bantu jelasin hasil akhirnya, tapi dia nggak bisa mengubah keputusan gate.
+## Quickstart
 
-Terus setiap keputusan dicatat sebagai receipt yang dirantai pakai hash. Jadi riwayatnya nggak bisa diedit diam-diam belakangan. Kalau ada yang ngutak-atik catatan lama, rantainya putus dan ketahuan.
-
-Mau lihat langsung?
+Standard library only, Python 3.11+. No dependencies to install.
 
 ```bash
-python3 -m evidence_runtime               # demo klaim + gate + receipt
-python3 -m evidence_runtime improve-demo  # demo loop self-improvement
-python3 -m evidence_runtime eval          # jalanin eval suite skill
-python3 -m evidence_runtime memory-demo   # demo memori semantik
-python3 -m evidence_runtime working-demo  # demo working memory
-python3 -m evidence_runtime calibration-demo # demo kalibrasi confidence
-python3 -m evidence_runtime plan-demo     # demo plan-as-claims
-python3 -m evidence_runtime identity-demo # demo identitas kriptografis
-python3 -m evidence_runtime checkpoint-demo # demo checkpoint + proof bundle
-python3 -m evidence_runtime anchor-demo   # demo anchor hash checkpoint ke Solana devnet (butuh network)
-python3 -m evidence_runtime verify-bundle <bundle.json> --fingerprint <fp> # verifikasi bundle, ter-anchor
-python3 -m evidence_runtime verify-bundle <bundle.json> --anchor-pubkey <b58> # verifikasi lawan anchor on-chain devnet
+python3 -m evidence_runtime                  # claim -> gate -> receipt demo
+python3 -m evidence_runtime improve-demo     # self-improvement loop demo
+python3 -m evidence_runtime eval             # run registered skill eval suites
+python3 -m evidence_runtime memory-demo      # semantic memory demo
+python3 -m evidence_runtime working-demo     # working memory demo
+python3 -m evidence_runtime calibration-demo # confidence calibration demo
+python3 -m evidence_runtime plan-demo        # plan-as-claims demo
+python3 -m evidence_runtime identity-demo    # cryptographic identity demo
+python3 -m evidence_runtime checkpoint-demo  # checkpoint + proof bundle demo
+python3 -m evidence_runtime cadence-demo     # checkpoint/anchor cadence demo (mock anchor)
+python3 -m evidence_runtime anchor-demo      # anchor a checkpoint hash on Solana devnet (network)
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
-python3 -m pytest                         # 562 tes
+python3 -m evidence_runtime verify-bundle <bundle.json> --fingerprint <fp>
+python3 -m evidence_runtime verify-bundle <bundle.json> --anchor-pubkey <base58>
+python3 -m pytest                            # 579 tests
 ```
 
-Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
+Exit codes are part of the contract, because automation will read
+them: demos exit 0 on success; unknown commands and extra arguments
+exit 2, never silently ignored. `verify-bundle` exits 0 only on
+anchored `PASS`, 3 on `PASS-UNANCHORED` and `PASS-SIGNED-MEMO`
+(internally consistent, but not success), 1 on `FAIL`.
+`verify-cycle` exits 0 only on a clean `PASS`, 3 on `PASS-LEGACY`,
+`PASS-UNANCHORED`, and `PASS_WITH_RECONSTRUCTION_GAP`, 4 on
+`UNVERIFIED`, 1 on `FAIL`. `anchor-demo` exits 0 only when the anchor
+is confirmed on devnet, 1 on honest failure (unfunded key,
+unconfirmed submission), 2 on usage errors.
 
-## Terus dia bisa memperbaiki dirinya sendiri?
+## How a claim flows
 
-Bisa, tapi dengan aturan yang sama: **harus bawa bukti.**
+An agent files a **claim** ("the parser tests pass") with attached
+**evidence**. The gate — deterministic code, no model judgement —
+checks it:
 
-Super-zyel boleh ngusulin perubahan ke skill-nya sendiri. Tapi usulan itu diperlakukan kayak klaim biasa, dan angka eval-nya nggak boleh dia karang sendiri. Setiap skill punya eval suite terdaftar yang hash-nya dikunci di registry. Runner tepercaya di repo ini yang menjalankan suite itu ke konten lama dan konten usulan, kasus per kasus, lalu gate menghitung ulang semuanya, termasuk menilai ulang kedua konten terhadap suite-nya. Laporan eval karangan, suite palsu, atau hasil per kasus yang nggak cocok hitungannya, langsung REJECTED. Kalau nggak ada eval, NEEDS_EVIDENCE. Kalau hasilnya malah lebih jelek, REJECTED. Kalau membaik dan semua check lolos, ACCEPTED, tapi tetap belum diterapkan.
+- Evidence complete and every check passes: **ACCEPTED**.
+- Evidence failed, tampered, or self-contradictory: **REJECTED**.
+- Evidence missing or unverifiable: **NEEDS_EVIDENCE**. Calibrated
+  ignorance is a first-class verdict. "I don't know yet" is a valid
+  answer; guessing is not.
 
-Batas jujurnya: runner ini kode tepercaya di repo yang sama, jadi yang bisa mengubah runner, suite, atau registry memang sudah di dalam batas kepercayaan. Yang tertutup adalah pengusul yang mengarang angka. Yang belum tertutup adalah kualitas suite-nya sendiri, kasus eval yang lemah tetap bisa diakali dengan menulis ke arah tesnya.
+The claimant does not set the bar. Each claim type has canonical
+required evidence defined by the runtime (`tests_pass` needs a
+`test_report`; `bug_fixed` needs a `commit` and a `test_report`;
+`shipped` needs a `commit`; `skill_improvement` needs an
+`eval_report`; `action_done`, `fact_asserted`, and
+`forecast_outcome` need at least one recognised kind;
+`plan_completed` needs the planner-built `plan_report`, which earns
+credit for no other claim type). Evidence content is schema-validated
+per kind — a test report with failures is not evidence that tests
+pass, a `BLOCK` witness report is not a pass, duplicate JSON keys and
+NaN/Infinity are rejected — and every evidence item is bound to a
+SHA-256 commitment, so swapped bytes fail integrity.
 
-Kenapa? Karena skill itu instruksi yang bakal diikuti agent, jadi perlakuannya harus kayak kode. Penerapan terakhir tetap butuh approve manusia secara eksplisit. Nggak ada jalur auto-apply. Agent yang bisa mengubah dirinya sendiri diam-diam itu bukan fitur, itu masalah.
+Every verdict leaves a **receipt** in a hash-chained ledger. Editing
+history breaks the chain. Objections are admitted only when they
+reference evidence; disputes are capped and recorded. Adapters are
+the boundary to the outside world: `EvidenceProducer` and
+`PolicyEnforcer` protocols (including a budget policy that rejects
+NaN/infinity/boolean amounts), and a witness adapter that maps an
+external PR gate's PASS/REVIEW/BLOCK onto pass/missing/fail. Consumer
+systems act; super-zyel judges their claims and keeps the receipts.
 
-Siklus pertamanya sudah kejadian beneran, bukan demo: skill `evidence-first-claims` naik ke v0.1.1 lewat proposal IMP-REAL-001, eval runner membuktikan 10/12 jadi 12/12, gate ACCEPTED, manusia approve, receipt `de1de0e4` tercatat di `skills/receipts.jsonl`. Terus auditor luar nunjuk lubangnya: receipt doang itu nggak membuktikan apa-apa, karena proposal, laporan eval, dan verdict-nya nggak ikut ke-commit, jadi receipt karangan tangan verifikasinya identik. Bener juga. Makanya sekarang jalur apply resminya, `apply_and_record_cycle`, wajib ninggalin artefak lengkap di `skills/cycles/<proposal-id>.json`: target artefaknya dicek sebelum apply, dan kalau nulis artefaknya gagal, apply-nya di-rollback, jadi nggak ada siklus yang diterapkan tanpa artefak lewat jalur itu. (API level bawahnya, `apply_proposal`, masih ada dan memang nggak ninggalin artefak; jaminannya cuma berlaku di jalur resmi tadi, gue tulis apa adanya.) Siapa pun bisa hitung ulang binding artefaknya pakai `verify-cycle`: exit 0 cuma buat PASS bersih, dan PASS bersih itu sekarang artinya spesifik, approval bertanda tangan yang diverifikasi terhadap registry yang di-pin. Approval boolean lama statusnya `PASS-LEGACY`, approval bertanda tangan tapi registry-nya nggak di-pin statusnya `PASS-UNANCHORED`, dua-duanya exit 3 kayak status gap. Approval bertanda tangan tanpa registry buat ngeceknya statusnya `UNVERIFIED` exit 4. FAIL exit 1. Artefak IMP-REAL-001 sendiri hasil rekonstruksi belakangan, dan dia ngaku apa adanya: verdict hash aslinya nggak bisa dihitung ulang karena metadata proposal aslinya nggak kesimpan, jadi statusnya `PASS_WITH_RECONSTRUCTION_GAP` dengan exit 3, bukan PASS bersih. Deklarasi rekonstruksi itu sendiri bukan bukti asal-usul, siapa pun bisa nulis deklarasi, makanya status gap nggak pernah exit 0. Approval manusia waktu itu gue tulis jujur sebagai atestasi operator, bukan bukti identitas kriptografis; sekarang jalur kuatnya sudah ada, lihat bagian identitas di bawah, dan jalur boolean lama tetap gue labeli atestasi apa adanya.
+## Self-improvement, with proof
 
-Satu batas lagi yang sekarang kelihatan: skill-nya sudah mentok di plafon suite, 12/12. Patch berikutnya ke skill itu nggak akan bisa lolos gate eval sampai suite-nya ditambah kasus baru yang konten sekarang gagal. Nambah kasus itu perubahan yang harus di-review manusia, bukan diakali agent.
+The runtime may propose patches to its own skills. A proposal is a
+claim like any other, and the proposer does not get to invent the
+numbers: each skill has a hash-registered eval suite, a trusted
+runner in this repo executes the suite against the current and
+proposed content case by case, and the gate re-scores both contents
+and recomputes the metric itself. Fabricated reports, unregistered
+suites, and inflated case counts are rejected. No eval means
+`NEEDS_EVIDENCE`; a regression means `REJECTED`; an improvement means
+`ACCEPTED` — and still not applied. Skills are instructions an agent
+will follow, so they are treated like code: **applying always
+requires explicit human approval. There is no auto-apply path.**
 
-## Terus memorinya gimana?
+The first cycle was real, not a demo: `evidence-first-claims` went
+from v0.1.0 to v0.1.1 under proposal IMP-REAL-001, the runner proved
+10/12 → 12/12, the gate accepted, a human approved, and the receipt
+is in `skills/receipts.jsonl`. An external audit then pointed out
+that a receipt alone proves little, so the official apply path
+(`apply_and_record_cycle`) now leaves a complete cycle artifact in
+`skills/cycles/<proposal-id>.json` — proposal, eval report, verdict,
+receipt, approval — validated before applying and rolled back if the
+artifact cannot be written. Anyone can recompute the bindings with
+`verify-cycle`. IMP-REAL-001 itself was backfilled afterwards and
+says so: its original verdict hash cannot be recomputed because the
+original proposal metadata was not preserved, so it reports
+`PASS_WITH_RECONSTRUCTION_GAP` (exit 3), never a clean pass. A
+reconstruction declaration is not provenance, and the status
+vocabulary refuses to pretend otherwise. Boolean human approval from
+that era is labelled legacy attestation (`PASS-LEGACY`); signed
+approval against an unpinned identity registry is `PASS-UNANCHORED`;
+signed approval with no registry to check against is `UNVERIFIED`.
+Plain `PASS` means signed approval verified against a pinned
+registry.
 
-Sama galaknya. Super-zyel sekarang punya memori semantik, tapi isinya bukan fakta telanjang yang entah datang dari mana. Setiap fakta yang mau masuk harus lewat gate yang sama: subjek, predikat, nilai, siapa yang ngaku, dan bukti yang hash-nya dicek. Ada bukti dan lolos, faktanya dipercaya. Nggak ada bukti, dia disimpan sebagai belum terverifikasi dan nggak akan pernah dikembalikan sebagai fakta terpercaya. Buktinya palsu, ditolak, dan penolakannya ikut tercatat.
+Two honest limits. The eval runner is trusted code in this repo, so
+whoever can modify the runner, suite, or registry is inside the trust
+boundary; what is closed is the proposer inventing numbers, not weak
+suite cases that can be written toward. And the one registered skill
+is at its suite ceiling, 12/12: the next patch to it cannot pass the
+eval gate until a human reviews and adds cases the current content
+fails. That is the gate working as intended.
 
-Yang paling gue suka: kalau dua fakta terpercaya saling bertabrakan, nggak ada yang diam-diam menang. Dua-duanya disimpan, dua-duanya ditandai contested, dan query terpercaya nggak mengembalikan satu pun sampai konfliknya diselesaikan secara eksplisit lewat supersede yang juga harus bawa bukti dan alasan. Fakta lama yang digantikan tetap ada di store, ditandai superseded, nggak pernah dihapus. Dan setiap hasil query selalu bawa provenance-nya: sumbernya siapa, buktinya apa, verdict dan receipt-nya mana. Nggak ada API yang ngasih nilai doang tanpa asal-usulnya. Confidence juga dihitung dari bukti dan koroborasi sumber berbeda, bukan dikarang yang ngaku; varian ejaan sumber yang sama nggak dihitung berkali-kali, dan fakta yang sudah digantikan confidence-nya dikunci rendah. Pas store dimuat ulang, setiap record diturunkan ulang semantiknya, jadi record karangan yang rantainya rapi tapi isinya mustahil (koroborasi nilai lain, supersede tanpa bukti) gagal dimuat, bukan ikut dihitung.
+## Memory: semantic, working, and calibration
 
-Batas jujurnya tetap sama kayak bagian lain: provenance membuktikan siapa yang ngaku dan bukti apa yang dia bawa, bukan membuktikan faktanya benar. Bukti karangan yang bentuknya rapi masih bisa lolos skema, dan deteksi konfliknya masih pencocokan subjek+predikat persis, belum ada pemahaman bahasa. Itu gue tulis apa adanya, bukan gue tutup-tutupi.
+**Semantic memory** is a gate-judged fact store. Asserting
+(subject, predicate, value) files a `fact_asserted` claim with a
+source and evidence. Accepted assertions become trusted facts;
+`NEEDS_EVIDENCE` assertions are stored unverified and never returned
+as trusted; rejected assertions are audit trail only. Every query
+result carries its provenance — source, evidence hashes, verdict,
+receipt — because there is no bare-value API. When two trusted facts
+contradict, both are kept and flagged contested, and trusted query
+returns neither until an explicit evidence-backed supersede resolves
+it; superseded facts stay in the store, marked, never deleted.
+Confidence is derived from evidence kinds and distinct-source
+corroboration, never self-reported. On load, every record's semantics
+are re-derived, so a hand-forged record with a tidy hash chain but
+impossible content fails to load. The limit, plainly: provenance
+proves who asserted what with which evidence, not that the fact is
+true, and conflict detection is exact subject+predicate matching,
+not language understanding.
 
-## Terus working memory sama kalibrasinya gimana?
+**Working memory** is the bounded desk, not the archive: goals,
+hypotheses, observations, open questions, pending decisions, capacity
+64 by default. Overflow expires due items first, then evicts
+lowest-priority oldest — and every eviction and expiry is a recorded
+event, never silent. Contradictory hypotheses coexist, labelled as
+hypotheses. Working items are not facts and earn zero fact credit:
+promotion to semantic memory goes through the same gate with
+evidence, is bound to the claim triple and source declared when the
+item entered the set, and a failed promotion leaves no trusted fact
+behind. Expired-but-unswept items refuse promotion, update, and
+resurrection. It is an explicit store, not an attention mechanism;
+nothing decides what deserves attention.
 
-Working memory itu meja kerja kecilnya: goal, hipotesis, observasi, pertanyaan terbuka, keputusan yang pending. Kapasitasnya dibatasi keras, default 64 item. Kalau penuh, item kedaluwarsa dibuang duluan, terus yang prioritasnya paling rendah dan paling tua, dan pembuangannya tercatat sebagai event, nggak pernah diam-diam. Hipotesis yang saling bertabrakan boleh hidup berdampingan, dilabeli hipotesis apa adanya. Yang penting: item di working memory itu bukan fakta dan nggak dapat kredit fakta sama sekali. Dia baru jadi fakta semantik kalau dipromosikan lewat gate yang sama dengan bukti, tanpa bukti hasilnya unverified dan itemnya tetap di meja. Promosi itu terikat ke itemnya: triple klaim dan sumbernya dideklarasikan pas item masuk meja, promosi yang triple atau sumbernya beda ditolak, dan promosi yang gagal nggak ninggalin fakta terpercaya diam-diam. Item yang sudah kedaluwarsa, walau belum disapu, nggak bisa dipromosikan, diubah, atau dihidupkan lagi. Snapshot-nya juga nggak pernah ngasih konten telanjang, selalu sama sumber, umur, expiry, prioritas, dan link-nya.
+**Calibration** closes the loop on confidence. Predictions are
+recorded with stated confidence before outcomes are known; outcomes
+resolve only through the gate with evidence. From the recorded pairs
+the store derives Brier score, reliability bins, and expected
+calibration error. The demo is deliberately overconfident — 25
+predictions at 0.9, 10 correct — and the numbers say so: Brier 0.49,
+ECE 0.5. Below 20 resolved predictions the status is `INSUFFICIENT`
+and no score is claimed; that floor cannot be lowered by parameter,
+and subgroup scores below it are withheld, counts only. Per-bin
+adjustment suggestions are reported as `suggestion_not_applied` and
+never applied automatically. A semantic fact's derived confidence can
+register as a prediction, bound to the real fact, timestamped at
+registration (never backdated to assertion), and resolved through
+the fact-status path when the fact is superseded or confirmed.
+Selection bias — only registering easy predictions — is real and
+undetectable by the store; the numbers measure the predictions that
+were recorded.
 
-Kalibrasi itu sisi sebaliknya: confidence yang dinyatakan dicatat sebelum hasilnya ketahuan, terus hasilnya cuma bisa diresolusi lewat gate dengan bukti. Dari pasangan itu dihitung Brier score, reliability bins, dan ECE. Contoh demonya sengaja dibuat overconfident: 25 prediksi confidence 0,9, yang bener cuma 10, hasilnya Brier 0,49 dan ECE 0,5. Di bawah 20 prediksi teresolusi statusnya `INSUFFICIENT` dan nggak ada angka kalibrasi yang diklaim, karena kalibrasi dari segelintir hasil itu cuma gaya-gayaan. Lantai 20 itu nggak bisa diturunkan lewat parameter, dan rincian per sumber/per jenis/per bin di bawah lantai itu cuma ngasih hitungan, angkanya ditahan. Prediksi dari fakta semantik juga terikat beneran: faktanya harus ada di memori dengan confidence turunan itu, waktu daftarnya waktu registrasi bukan dimundurkan ke waktu fakta dinyatakan, fakta yang sudah diputuskan nggak bisa masuk sebagai prediksi terbuka, dan prediksi fakta cuma bisa diresolusi lewat jalur status fakta, bukan jalur generik. Saran penyesuaian per bin dilaporkan berlabel `suggestion_not_applied`, nggak pernah diterapkan otomatis ke confidence fakta. Confidence fakta semantik juga bisa didaftarkan jadi prediksi pas fakta masuk, dan supersede belakangan meresolusinya jadi salah, tetap lewat gate.
+## Planning: plan-as-claims
 
-Batas jujurnya: working memory ini store eksplisit, bukan mekanisme atensi, dia nggak mutusin apa yang pantas diperhatikan. Kalibrasi mengukur confidence lawan hasil yang tercatat, bukti hasil tetap kena celah H4 yang sama, dan yang cuma mendaftarkan prediksi gampang bakal kelihatan terkalibrasi bagus di sampel bias yang nggak bisa dideteksi store ini.
+A plan is a DAG of steps, and each step is a claim with canonical
+evidence requirements and dependencies. A step is done only when the
+gate accepts its evidence; there is no mark-done API and caller
+verdicts are never trusted. Claiming a step before its dependencies
+are accepted is refused outright. A step claimed without evidence is
+`blocked_on_evidence`, not done, and its dependents wait. A rejected
+step fails that plan version and blocks its dependents permanently;
+the way out is a revised plan that supersedes the old one, never an
+edited history. Plan status and progress are derived from step
+verdicts, and completion is filed as its own `plan_completed` claim
+whose report the planner builds from derived state. The planner
+judges step claims; it does not generate plans or execute steps —
+that remains the LLM's and other systems' work. Dependencies are a
+plain DAG: no conditional branches, no replanning intelligence yet.
 
-## Terus rencananya gimana?
+## Identity: authority is granted, never asserted
 
-Rencana di sini bukan daftar tugas yang bisa dicentang agent sesuka hati. Plan itu graf langkah, dan setiap langkah adalah klaim yang harus lewat gate yang sama: langkah cuma bisa jadi done kalau buktinya ACCEPTED. Nggak ada tombol "tandai selesai", verdict karangan dari yang ngaku nggak dipercaya, dan progres plan dihitung dari verdict langkah-langkahnya, bukan dilaporkan sendiri.
+Approvals used to be a boolean an operator recorded. Now there is
+cryptographic identity: Ed25519 keys for humans and agents, a
+hash-chained identity registry, and approvals as signatures over the
+exact proposal id and proposed-content hash — approving patch A can
+never apply patch B. Nonces are consumed into the identity log at
+apply time, so replayed approvals are refused. Verdicts can be
+identity-signed for third-party verification; gate HMAC and identity
+signature prove different things (the gate produced this verdict vs.
+a scope holder endorsed it) and are never conflated. A verdict the
+gate never produced, signed by a `verdict_sign` holder, is refused by
+default and labelled `signer-minted` when explicitly allowed.
 
-Aturannya galak kayak yang lain. Langkah yang diklaim sebelum dependensinya beres ditolak mentah-mentah. Langkah tanpa bukti statusnya blocked, bukan done, dan yang bergantung sama dia tetap nunggu. Langkah yang buktinya ditolak bikin plan versi itu gagal dan dependensinya keblokir permanen, jalan keluarnya bukan ngedit riwayat, tapi bikin plan revisi baru yang menggantikan yang lama. Selesainya plan pun bukan deklarasi: penyelesaian diajukan sebagai klaim sendiri, laporannya dibangun planner dari keadaan sebenarnya, dan gate yang mutusin.
+The lifecycle is complete: self-signed registration
+(proof of possession), rotation signed by the old key plus proof of
+the new one (old signatures verify historically, new approvals from
+a rotated-out key are refused), revocation by the key itself or a
+live designated recovery identity, expiry, and scoped, expiring,
+use-limited delegation whose full chain is re-validated at every use
+and which can never exceed the delegator's authority, in scope or in
+time.
 
-Batas jujurnya: planner ini menilai klaim langkah, dia nggak bikin rencana dan nggak menjalankan langkahnya. Bikin rencana tetap kerjaan LLM, menjalankan tetap kerjaan sistem lain. Dependensinya juga masih graf sederhana, belum ada cabang kondisional atau replanning pintar. Itu gue tulis apa adanya.
+The load-bearing rule, learned from an external audit that rejected
+an earlier version: **registration confers no authority.** A new
+identity starts with nothing it can use; asserted roles and scopes
+are inert. Authority arrives only via grants signed by an
+`identity_admin` holder, and the sole initial admin is the
+explicitly marked genesis identity — the first event of an empty
+registry. Anchoring is always stated: results against a registry
+pinned by genesis fingerprint or anchor are `identity-anchored`,
+against an unpinned registry `identity-unanchored`, and signed apply
+against an unpinned registry is refused unless explicitly accepted
+under that label. Legacy boolean approval and per-process HMAC paths
+remain, labelled `PASS-LEGACY` and `legacy-hmac` in their statuses,
+not in fine print.
 
+Limits, stated plainly: the Ed25519 implementation is pure Python
+(the runtime is standard-library only) and is **not side-channel
+resistant**; do not use it where an attacker can measure the signing
+process on the same machine. Key custody is the operator's problem —
+mode-0600 key files, symlinks refused, no hardware keys, no
+passphrase encryption. A signature proves which key approved what,
+never that the approval was correct or informed. Binding an identity
+id to a real human is out-of-band; registration is first-come.
 
-## Terus siapa yang approve?
+## Verifiable ledger: checkpoints and proof bundles
 
-Dulu jawabannya lemah: boolean `human_approved` yang dicatat operator. Siapa pun yang bisa nulis artefak bisa nulis `true`. Sekarang ada identitas kriptografis beneran: kunci Ed25519 buat manusia dan agent, registry identitas yang riwayatnya dirantai hash, dan approval berupa tanda tangan atas proposal id + hash konten usulan persis. Approve patch A nggak akan pernah bisa dipakai buat menerapkan patch B. Nonce-nya dicatat di log identitas pas apply, jadi approval yang sama diputar ulang bakal ditolak. Verdict gate juga bisa ditandatangani kunci agent, dan pihak ketiga bisa verifikasi tanpa secret bersama, beda sama HMAC per-proses yang lama. Tapi dua tanda tangan itu nggak dicampuradukkan: HMAC gate membuktikan gate yang memproduksi verdict-nya, tanda tangan identitas membuktikan pemegang scope yang mengesahkannya. Verdict karangan tangan yang cuma ditandatangani agent, tanpa gate pernah jalan, ditolak ledger secara default; kalau operator memang mau mencatatnya, harus opt-in eksplisit dan labelnya `signer-minted`, nggak pernah menyamar jadi hasil gate.
+Every store in the runtime — receipts, semantic and working memory,
+calibration, planning, identity, skill receipts, cycle receipts — is
+an append-only hash-chained log. A **checkpoint** is a signed
+statement committing to all of them at once: each store's length,
+head hash, and store-name-bound Merkle root, or an explicit absent
+marker for a known store whose file is missing, so deleting a store
+file is visible in the next checkpoint instead of clean.
+Checkpoints are themselves hash-chained by sequence number and
+previous-checkpoint hash, coverage is recorded explicitly, and a
+store may leave coverage only via a signed retirement record.
+Creating a checkpoint that its own verifier would fail — truncated
+store, rewritten prefix, absurd timestamp — is refused at creation,
+not published and caught later. Prefix consistency is a real
+RFC 6962 consistency proof, not a retained head hash.
 
-Siklus hidup kuncinya lengkap, bukan cuma fungsi sign: registrasi harus ditandatangani kuncinya sendiri, rotasi ditandatangani kunci lama plus bukti kunci baru beneran dipegang (tanda tangan lama sebelum rotasi tetap valid secara historis, approval baru dari kunci lama ditolak), revokasi bisa oleh kunci itu sendiri atau identitas recovery yang ditunjuk dan masih hidup, kunci kedaluwarsa nggak bisa approve. Dan ini pelajaran dari auditor: **registrasi nggak ngasih kewenangan apa-apa.** Dulu siapa pun yang register bisa ngaku punya semua scope, dan itu lubang beneran. Sekarang identitas baru mulai tanpa scope sama sekali; kewenangan cuma datang dari grant yang ditandatangani pemegang `identity_admin`, dan admin pertama adalah identitas genesis, satu-satunya yang lahir dengan kewenangan, tercatat eksplisit sebagai event pertama registry. Manusia bisa delegasi kewenangan terbatas ke agent: scope-nya jelas, ada expiry, ada batas pakai, rantai delegasinya dicek utuh sampai akarnya setiap kali dipakai, dan delegasi nggak bisa melebihi kewenangan yang dimiliki pemberinya, termasuk soal waktu. Agent yang cuma dikasih `skill_apply` sekali pakai ya cuma bisa itu, sekali.
+From a checkpoint you export a **proof bundle**: full records, or
+Merkle inclusion proofs for selected records plus the consistency
+proof. Anyone can verify it with `verify-bundle`, no server of ours
+involved. But "without trusting us" has a condition, and the status
+vocabulary enforces it: a plain `PASS` (exit 0) requires a trust
+anchor the verifier supplies — a pinned signer fingerprint and/or a
+trusted previous checkpoint, or a matching on-chain anchor (below).
+Without one, an internally consistent bundle is `PASS-UNANCHORED`
+(exit 3), because a fabricated history signed by a key created a
+minute ago is also internally consistent. Against an anchor, edited
+records, truncated or dropped stores, replayed checkpoints, forged
+signatures, and signer changes without a rotation proof all `FAIL`.
+Unsigned checkpoints exist and are labelled weaker, never dressed as
+signed.
 
-Batas jujurnya gue tulis gede-gede: Ed25519-nya implementasi Python murni karena runtime ini stdlib-only, dan itu **nggak tahan side-channel**. Buat ancaman penyerang yang bisa ngukur proses signing dari mesin yang sama, ini bukan alatnya. Kustodi kunci juga tanggung jawab operator: file kunci mode 0600 dan symlink ditolak, tapi nggak ada hardware key dan nggak ada enkripsi passphrase. Tanda tangan membuktikan kunci siapa yang approve apa, bukan membuktikan approval-nya benar atau bebas manipulasi. Dan registrasi identitas itu first-come: mengikat id ke manusia beneran tetap urusan di luar sistem. Pelajaran auditor berikutnya: pinning genesis itu dulu cuma tersedia, nggak pernah diwajibkan, jadi registry substitusi yang nggak di-pin tetap menghasilkan label "identity" polos. Sekarang anchoring selalu disebut apa adanya di setiap hasil: `identity-anchored` kalau registry-nya di-pin ke fingerprint genesis atau anchor, `identity-unanchored` kalau nggak. Apply pakai approval bertanda tangan terhadap registry yang nggak di-pin ditolak secara default, harus opt-in eksplisit dan artefaknya mencatat label unanchored itu. Approval bertanda tangan yang diverifikasi tanpa registry statusnya `UNVERIFIED`, nggak pernah menyamar jadi PASS. Jalur lama, boolean approval dan HMAC, tetap ada tapi labelnya nempel di statusnya sendiri, `PASS-LEGACY` dan provenance `legacy-hmac`, bukan cuma di detail kecil.
+A checkpoint proves consistency with the heads it commits to, never
+the truth of the records. Without external publication an operator
+can still withhold or wholesale-replace a checkpoint; the verifier
+catches inconsistency against what it already trusts. Closing that
+gap is what anchoring is for.
 
-## Ini gabungan dari mana?
+## Solana anchoring (devnet)
 
-Super-zyel bukan proyek yang lahir dari nol. Ini hasil gue bersih-bersih repo sendiri, terus sadar tiga proyek lama gue ternyata kepingan puzzle yang sama:
+Phase 4 publishes the checkpoint hash as a Solana memo transaction
+from a dedicated anchoring key whose only job is paying memo fees.
+What goes on-chain is the hash, the checkpoint sequence number, the
+signer fingerprint, and the cluster genesis hash — no records, no
+memory, no chain-of-thought. The blockchain is a notary, not a
+database. Status today is **devnet, proven live**; mainnet is
+deliberately not enabled, no shipped CLI path enables it, and the
+provider refuses a mainnet genesis without an explicit double
+acknowledgement. That decision is the operator's to revisit; the
+mechanism is cluster-agnostic and already tested.
 
-- **deadlock**, proyek sengketa antar agent. Dari sini datang verdict tiga arah dan aturan "ACCEPTED itu mustahil kalau ada check yang gagal".
-- **receipt-agent**, agent yang tugasnya mengaudit klaim agent lain. Dari sini datang model check dan ledger receipt-nya.
-- **witness**, gate fail-closed buat PR. Dia nggak gue copy masuk, dia nyambung lewat adapter sebagai penjaga sebelum dan sesudah aksi.
+Cluster identity comes from the endpoint's own genesis hash, never
+its URL — a generic mainnet endpoint cannot pass as "custom", and a
+userinfo trick cannot impersonate devnet. An unrecognised genesis
+publishes only under an explicit operator declaration recorded as
+`declared-not-verified`. Publish is conflict-refusing (a different
+hash for the same sequence is refused before any fee), idempotent
+for the identical checkpoint, balance-checked, and reports
+`anchored` only after the transaction is observed confirmed; before
+that it is `submitted-unconfirmed`. The pending submission is
+persisted before sending, in the safe shape by default: the pending
+path is derived from the anchoring pubkey in a canonical state
+directory, not from the key file's location, so a copied key shares
+reconciliation state instead of double-paying. Publish with no
+derivable pending path is refused unless explicitly accepted under a
+`none-accepted-no-reconciliation` label. Corrupted or tampered
+pending state fails closed before any fee. Publishing is serialised
+per anchoring key — in-process lock plus an ownership-token,
+heartbeat-refreshed lockfile — with ownership re-validated
+immediately before sending, so parallel conflicting publishes cannot
+both anchor and poison a sequence number.
 
-Modul lain kayak market-atlas atau policy spending nggak gue lebur kodenya. Mereka nyambung lewat interface kecil sebagai penghasil bukti atau penegak policy. Beda bahasa, beda repo, nggak masalah, yang penting kontrak buktinya sama.
+Verification is symmetric. `verify-bundle --anchor-pubkey <base58>`
+fetches the anchor from chain (devnet RPC by default, devnet genesis
+expected unless the verifier says otherwise) and matches it against
+the bundle. Anchored credit requires on-chain inclusion established
+by the recognised Solana provider — recognised by exact class
+identity, not spoofable name strings — with the record's evidence
+re-verified, checked against the verifier's expected genesis/cluster.
+Record-asserted cluster, status, and slot fields are never trusted.
+Evidence carried by an unrecognised provider — a signed transaction
+message and memo — proves the anchoring key signed that memo, not
+that it ever landed on-chain, so it earns `PASS-SIGNED-MEMO`
+(exit 3, `anchored` false), and a memo bound to another cluster's
+genesis earns nothing for the claimed cluster. Fetch pins the
+anchoring pubkey (anyone can memo anything), paginates the key's
+whole visible history with an explicit search-incomplete failure at
+the bound, trusts no listing hints, and re-verifies the transaction
+signature locally, so a lying RPC cannot invent an anchor without
+the private key.
 
-Yang sengaja tetap pisah: **sq-alpha** berdiri sendiri, **grass** itu bahasa pemrograman, proyek lain lagi. Nggak semua hal harus dilebur jadi satu.
+Limits: an anchor proves the hash existed by a slot and was
+published by that key — not record truth, not ledger completeness.
+Fetch trusts the RPC endpoint's view of history unless cross-checked
+against another endpoint or explorer. Devnet can reset, so a devnet
+anchor is proof of mechanism, not a durable record. Anchoring-key
+custody is the operator's: mode-0600 file outside the repo, never
+committed.
 
-## Status jujur
+One decision is locked: **the ledger stays chain-agnostic.** Solana
+is one anchoring provider behind an interface. If anchoring moves,
+the cognitive core and trust engine do not move with it.
 
-Ini bukan AGI, dan gue nggak akan ngaku-ngaku itu. Otaknya masih disewa dari LLM. Yang gue bangun dan gue miliki adalah lapisan di sekelilingnya: memori, gate, bukti, audit, dan loop belajar yang nggak bisa jalan tanpa pembuktian.
+## Cadence: checkpoints without remembering
 
-Peta lengkapnya, termasuk komponen mana yang sudah ada, mana yang baru embrio, dan mana yang belum ada sama sekali, gue tulis apa adanya di [ARCHITECTURE.md](ARCHITECTURE.md). Rencana migrasi repo asalnya ada di [MIGRATION.md](MIGRATION.md).
+Checkpointing used to be a manual act, which meant the verifiable
+ledger lived only when the operator remembered. `CadenceRunner`
+closes that with a policy — checkpoint every N new records and/or
+every T seconds, optionally anchor each checkpoint — invoked by an
+external scheduler:
 
-## Lisensi
+```python
+from evidence_runtime.cadence import CadencePolicy, CadenceRunner
 
-MIT. Pakai, fork, oprek, silakan. Cuma satu permintaan: kalau agent lo ngaku beres, minta buktinya.
+runner = CadenceRunner(
+    "/path/to/workspace",
+    CadencePolicy(every_n_records=50, every_seconds=3600,
+                  anchor=False),
+    signer_keypair=operator_key, signer_id="operator")
+result = runner.tick()   # decides due / skipped / heartbeat
+```
 
+```cron
+# Tick every 10 minutes; the runner decides if anything is due,
+# so over-ticking is harmless.
+*/10 * * * * cd /path/to/workspace && python3 -c "from evidence_runtime.cadence import CadencePolicy, CadenceRunner; CadenceRunner('.', CadencePolicy(every_n_records=50, every_seconds=3600)).tick()"
+```
 
-## Terus riwayatnya bisa diaudit orang lain nggak?
+Due by growth means covered stores grew by N records since the last
+checkpoint; due by time means T seconds elapsed since the last
+checkpoint (frequent ticks cannot postpone it — elapsed is measured
+from the checkpoint, not the last tick). A time-due tick with no
+store change mints a **heartbeat** checkpoint, labelled as such in
+the run history, never disguised as growth. A tick that is not due
+records `skipped` and mints nothing.
 
-Bisa, itu fase 3: **verifiable ledger**. Semua store di runtime ini (receipt, memori, plan, identitas) adalah log append-only yang dirantai hash. Checkpoint adalah pernyataan bertanda tangan yang mengunci head semua store sekaligus: panjangnya, hash terakhirnya, dan Merkle root-nya. Checkpoint-nya sendiri juga dirantai, jadi nggak bisa ada checkpoint sisipan diam-diam.
+State is a hash-chained run history (`cadence-state.jsonl`):
+every tick's outcome, reason, checkpoint seq/hash, store
+lengths/heads, growth, elapsed, and anchor results, replay-validated
+on load so tampering fails closed. Checkpoint files
+(`checkpoints/checkpoint-NNNNNN.json`) are written before the state
+event that records them, atomically and without clobbering. Crash
+safety is reconciliation: every tick scans the checkpoint directory,
+validates shape, hash, signature, and chain linkage, and adopts any
+checkpoint the state does not know yet instead of minting a duplicate
+sequence number. State claiming a checkpoint whose file is gone, a
+sequence gap, or a state/file hash conflict all fail closed.
 
-Dari checkpoint itu bisa diekspor **proof bundle**: isinya checkpoint plus record lengkapnya, atau bukti Merkle buat record tertentu saja. Siapa pun bisa verifikasi bundle itu sendiri pakai `verify-bundle`, tanpa server kita. Tapi "tanpa percaya kita" itu ada syaratnya, dan auditor nangkep gue ngomong terlalu pede di sini: verifier harus punya alasan independen buat percaya penandatangannya, entah fingerprint yang di-pin (`--fingerprint`) atau checkpoint sebelumnya yang sudah dia percaya (`--previous`). Tanpa anchor itu, bundle yang konsisten internal statusnya `PASS-UNANCHORED` dengan exit 3, nggak pernah PASS bersih exit 0, karena history karangan yang ditandatangani kunci yang baru dibuat semenit lalu memang konsisten, tapi bukan berarti bener. Dengan anchor: record diedit, store dipotong, store dihapus total, checkpoint lama diputar ulang, tanda tangan dipalsukan, penandatangan ganti tanpa bukti rotasi, semuanya FAIL. Bahkan bikin checkpoint-nya sendiri sekarang galak: checkpoint yang bakal FAIL di verifier sendiri, misalnya store kepotong dibanding checkpoint sebelumnya atau timestamp-nya ngawur, ditolak pas dibuat, bukan diterbitkan dulu baru ketahuan. Konsistensi prefix-nya bukti beneran gaya RFC 6962, bukan cuma head hash lama yang dipertahankan.
+With `anchor=True`, each new checkpoint is published through the
+injected provider, or through `SolanaAnchorProvider` on its devnet
+default when an anchoring keypair is supplied (loaded from its key
+file, so pending-anchor reconciliation derives the canonical
+per-pubkey state). An anchor failure
+never loses the checkpoint: the failure is recorded, the checkpoint
+joins a pending queue, and the next tick retries it before deciding
+anything else. A checkpoint already recorded anchored is never
+published again; a crash between publish and state save may re-call
+publish, which the Solana and local providers make idempotent for
+the identical checkpoint. Concurrent ticks are serialised by an
+ownership-token lockfile; exactly one wins, the other returns
+`locked` and records nothing. Backdated ticks are refused.
 
-Batas jujurnya: checkpoint membuktikan konsistensi dengan head yang dikunci, bukan kebenaran isinya. Checkpointing juga masih tindakan manual lewat API/CLI, belum ada cadence otomatis di runtime, dan cakupannya dicatat eksplisit di checkpoint-nya termasuk store yang absen. Checkpoint tanpa tanda tangan juga ada, tapi dilabeli lebih lemah apa adanya, nggak pernah menyamar jadi yang bertanda tangan.
+Honest limits: this is a runner, not a daemon — cron or systemd own
+the clock, and a workspace nobody ticks does not checkpoint.
+Cadence state is not itself a checkpointed store (it records
+checkpoints; committing to it from inside one would be circular),
+though its hash chain is tamper-evident against an externally stored
+anchor like every store here. Devnet anchoring costs zero-value SOL;
+if mainnet is ever enabled, each anchored checkpoint costs one memo
+transaction fee, so anchor cadence becomes a small recurring cost to
+budget for. Growth counts records, not importance: a same-length
+rewrite waits for the time trigger, and checkpoint creation then
+refuses it against the previous checkpoint, as it should.
 
-## Terus hash-nya dipublikasikan ke mana?
+## Architecture at a glance
 
-Ke Solana, itu fase 4: **anchoring**, dan statusnya jujur aja: **devnet**. Hash checkpoint dipublish sebagai transaksi memo dari kunci anchoring khusus yang tugasnya cuma bayar fee memo. Yang naik ke chain cuma hash, nomor urut checkpoint, fingerprint penandatangan, dan genesis hash cluster-nya, biar memo devnet nggak identik byte-per-byte sama memo mainnet. Anchor lama format v1 yang sudah terlanjur di devnet tetap bisa diambil, dilabeli `legacy-unbound` apa adanya, dan publish nggak bayar lagi buat menggantinya. Nggak ada record store, nggak ada memori, nggak ada chain-of-thought. Blockchain itu notaris, bukan database.
+| Component | Status | Where |
+|---|---|---|
+| Cognitive architecture | Absent (rented LLM) | — |
+| World model | Absent | — |
+| Continual learning | Embryo | `self_improve.py`, `eval_runner.py`, `cycle.py` |
+| Reasoning & planning | Embryo | `planning.py` (plan-as-claims) |
+| Memory (episodic / procedural / semantic / working) | Embryo, 4 of 4 | `ledger.py`, `skills/`, `memory.py`, `working_memory.py` |
+| Metacognition | Embryo | `NEEDS_EVIDENCE`, `calibration.py` |
+| Grounded agency | Embryo | `adapters.py`, `witness_adapter.py` |
+| Trust & safety layer | Present | `gate.py`, `identity.py`, `checkpoint.py`, `solana_anchor.py`, `cadence.py` |
 
-Cluster-nya sendiri nggak pernah ditebak dari URL. Auditor nangkep versi sebelumnya ngelabeli cluster dari substring URL, jadi endpoint mainnet generik lolos sebagai "custom" dan trik userinfo bisa menyamar jadi devnet. Sekarang endpoint-nya ditanya genesis hash-nya langsung sebelum publish atau fetch dikreditkan. Genesis mainnet ditolak kecuali pengakuan eksplisit ganda, apa pun URL-nya. Genesis yang nggak dikenali itu `custom-unidentified`: publish ditolak kecuali operator mendeklarasikan cluster-nya secara eksplisit, dan deklarasi itu dicatat `declared-not-verified` di setiap record, nggak pernah diam-diam naik kelas jadi terverifikasi.
+The full map, the reasoning behind it, and the five-phase roadmap
+(planning foundation → cryptographic identity → verifiable ledger →
+Solana anchoring → decentralized agent network) are in
+[ARCHITECTURE.md](ARCHITECTURE.md). Phases 1–3 are present in embryo,
+phase 4 is present on devnet with mainnet deliberately deferred, and
+phase 5 is future work that only makes sense once other people use
+the earlier phases. One rule from the roadmap is absolute: **the
+full memory and the agent's chain-of-thought never go on-chain** —
+only hashes, metadata, signatures, and proofs; original data stays
+off-chain, access-controlled.
 
-Verifier bisa cek balik: `verify-bundle --anchor-pubkey <b58>` mengambil anchor dari chain dan mencocokkannya dengan hash checkpoint di bundle, sekalian cluster-nya harus cocok sama ekspektasi verifier (`--anchor-genesis`/`--anchor-cluster`, default-nya genesis devnet; field cluster/status/slot yang diklaim record nggak pernah dipercaya). Kredit anchored itu butuh inklusi on-chain yang dibuktikan fetch provider Solana yang dikenal verifier, dan pengenalan itu cek identitas kelas aslinya, bukan string nama yang bisa dipalsukan objek lain; record dari provider yang dikenal pun evidence-nya diverifikasi ulang, tanpa evidence nggak ada kredit anchored. Kalau provider-nya nggak dikenal tapi record-nya bawa evidence, pesan transaksi bertanda tangan plus memo-nya, itu cuma membuktikan kunci anchoring pernah menandatangani memo-nya, bukan transaksinya pernah mendarat di chain, jadi statusnya `PASS-SIGNED-MEMO` exit 3 dengan `anchored` tetap false, dan memo yang terikat genesis cluster lain nggak dapat kredit apa-apa buat cluster yang diklaim. Bendera `external_publication` yang dideklarasikan objek duck-typed nggak ngasih kredit apa-apa, record tanpa status anchored eksplisit atau tanpa cluster binding juga nggak pernah dikreditkan secara default. Provider tanpa pin, file lokal, atau objek duck-typed tanpa evidence maksimal `PASS-UNANCHORED` berlabel, dan file lokal nggak akan pernah disebut on-chain. Anchor yang diharapkan tapi nggak ada, atau hash-nya beda karena checkpoint-nya diganti, itu FAIL, bukan PASS-UNANCHORED yang disenyapkan. Dan karena siapa pun bisa memo apa pun, yang dihitung cuma memo yang ditandatangani kunci anchoring yang di-pin verifier; signature-nya diverifikasi ulang lokal dari transaksi yang dideskripsikan RPC, jadi RPC yang bohong nggak bisa mengarang anchor tanpa kunci privatnya. Fetch-nya juga nggak percaya hint di listing: semua transaksi di riwayat kunci anchoring diambil dan diverifikasi, dipaginasi sampai riwayatnya habis, dan kalau batas pencariannya kena duluan hasilnya error `search-incomplete` yang eksplisit, bukan "anchor nggak ada" yang diam-diam. Publish juga galak: anchor konflik buat nomor urut yang sama ditolak sebelum fee kebakar, anchor yang sama persis idempotent, kunci yang belum terdanai gagal dengan pesan jelas. Dan publish baru ngaku `anchored` setelah transaksinya teramati confirmed; sebelum itu labelnya `submitted-unconfirmed`. Kiriman yang belum confirmed itu dicatat persisten sebelum transaksi dikirim, dan bentuk aman itu default-nya: path pending diturunkan deterministik dari pubkey anchoring-nya di state dir kanonis, bukan dari lokasi file kunci, jadi kunci yang disalin ke folder lain tetap berbagi state pending yang sama dan nggak bayar dua kali sambil ngaku persisted; publish yang nggak punya path pending sama sekali ditolak, kecuali operator eksplisit menerima risikonya dan itu dilabeli `none-accepted-no-reconciliation` di record-nya. Jadi proses baru atau CLI yang di-run ulang merekonsiliasi kiriman lama dulu sebelum bayar fee kedua, dan file pending yang korup atau dimanipulasi, misalnya tinggi blok validitasnya ngawur jauh ke masa depan, bikin publish gagal sebelum fee kebakar. Publish juga diserialisasi per kunci anchoring, lock di dalam proses plus lockfile antar-proses yang bawa token kepemilikan dan heartbeat: yang melepas lock cuma pemiliknya, lock yang masih hidup nggak bisa dicuri diam-diam, dan kepemilikan dicek ulang persis sebelum transaksi dikirim, jadi dua publish konflik yang balapan nggak bisa dua-duanya anchor dan meracuni nomor urutnya.
+## Trust model and honest limits
 
-Batas jujurnya: anchor membuktikan hash itu sudah ada pada slot sekian dan dipublish kunci anchoring, bukan membuktikan isinya benar. Fetch tetap percaya pandangan RPC soal riwayat, kecuali dicek silang ke endpoint atau explorer lain. Devnet juga bisa reset, jadi anchor devnet itu bukti mekanisme, bukan catatan abadi. Mainnet sengaja belum diaktifkan dan nggak ada jalur CLI yang menyalakannya. Kustodi kunci anchoring tanggung jawab operator, file kunci mode 0600 di luar repo, nggak pernah di-commit.
+What the mechanisms prove, and what they do not:
 
-Satu keputusan yang dikunci: ledger tetap **chain-agnostic**. Solana cuma satu anchoring provider di belakang interface. Kalau provider-nya ganti, cognitive core dan trust engine nggak ikut bergerak.
+- **Consistency is not truth (the H4 gap).** Schema validation,
+  hash commitments, checkpoints, and anchors prove evidence is
+  well-formed, self-consistent, and existed at a point in time. A
+  fabricated but well-formed test report still passes the gate.
+  Producer authenticity needs trusted producers per evidence kind,
+  like the eval runner; it is not solved in general.
+- **A signature is not truth.** Identity signatures prove which key
+  approved or asserted what. They do not prove the approval was
+  correct, informed, or unmanipulated.
+- **An anchor is not completeness.** It proves a hash existed by a
+  slot and was published by the anchoring key. It does not prove
+  the ledger behind the hash is complete or truthful, and a signed
+  memo that was never submitted proves only the signature
+  (`PASS-SIGNED-MEMO`, never anchored credit).
+- **Unanchored is not a pass.** Internally consistent histories,
+  registries, and bundles without an independent trust anchor get
+  distinct non-success statuses and exit code 3. Legacy boolean/HMAC
+  paths are labelled legacy wherever they appear.
+- **Provenance is not truth.** Memory records who asserted a fact
+  with which evidence; contested facts stay contested until resolved
+  with evidence. Calibration measures recorded predictions against
+  recorded outcomes; selection bias is undetectable by the store.
+- **The suite ceiling is real.** `evidence-first-claims` is at
+  12/12; further patches wait for human-reviewed suite growth.
+  IMP-REAL-001 carries a declared reconstruction gap and reports it
+  forever (`PASS_WITH_RECONSTRUCTION_GAP`, exit 3).
+- **Mainnet is deferred.** Anchoring is devnet-proven; enabling
+  mainnet is a separate operator decision involving funding, fee
+  budgeting, cadence, and key custody. Nothing here enables it by
+  default or by accident.
+- **Code inside the process is inside the boundary.** Anything that
+  can call the gate in-process, modify the eval runner, or read the
+  key files is trusted by definition. The pure-Python Ed25519 is
+  not side-channel resistant, and key custody is the operator's.
+
+## Security model
+
+- Deterministic, fail-closed gate; no LLM in the verdict path.
+- Authority is granted, never asserted: registration confers
+  nothing, grants come from `identity_admin`, the genesis identity
+  is explicit, and anchoring (pinned vs unpinned) is stated in every
+  result.
+- Human approval is a hard gate for self-modification; skills are
+  treated like code; there is no auto-apply.
+- Hash-chained append-only stores everywhere, with strict JSON
+  parsing (duplicate keys, NaN/Infinity, absurd nesting rejected),
+  atomic writes, symlink refusal, size caps, and semantic replay on
+  load.
+- Evidence is hash-committed and schema-validated per kind; eval
+  suites are hash-registered and compute-bounded (catastrophic regex
+  shapes refused at parse time).
+- Anchoring keys are separate from identity keys, mode-0600, outside
+  the repo; cluster identity is genesis-derived; pending-anchor
+  reconciliation is the default shape; publish is serialised per key.
+
+## Where this came from
+
+super-zyel is a consolidation, not a greenfield project. Three
+earlier projects turned out to be pieces of the same puzzle:
+
+- **deadlock**, an agent dispute/arbiter system — source of the
+  three-way verdict and the rule that ACCEPTED is impossible when
+  any check fails.
+- **receipt-agent**, an agent that audits other agents' claims —
+  source of the check model and the receipt ledger.
+- **witness**, a fail-closed PR gate — connected through an adapter
+  as a before/after action guard, not copied in.
+
+Other modules (market data, spending policy, and similar) connect
+through the small producer/enforcer interfaces instead of being
+merged; different languages and repos are fine as long as the
+evidence contract is the same. Deliberately separate: **sq-alpha**
+stands alone as its own system, **market-atlas** remains its own
+actively developed project, and **grass** is a programming language,
+a different project entirely. The migration record, including what
+was archived or deleted and why, is in [MIGRATION.md](MIGRATION.md).
+
+## Development
+
+```bash
+python3 -m pytest        # 579 tests, 1 live-devnet test skipped
+```
+
+Runtime code is standard-library only, Python 3.11+. The package is
+`evidence_runtime/`; tests are in `tests/`; curated skills live in
+`skills/` (the large archive library stays in its own repo — only
+curated skills enter here). The live devnet anchor test runs only
+with `SUPER_ZYEL_LIVE_DEVNET=1` and a funded devnet anchoring key;
+the default suite is fully offline. External audit findings are
+treated as proposals to verify against the code, fixed by mechanism
+class rather than finding-by-finding, and re-audited before the next
+phase builds on them.
+
+## License
+
+MIT. Use it, fork it, take it apart. One request: when your agent
+says "done", ask for the receipt.

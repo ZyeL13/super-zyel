@@ -28,6 +28,13 @@ from .planning import (ClaimStepResult, CompletionResult, Plan,
                        validate_plan)
 from .schema import (Action, Check, Claim, Dispute, EvidenceRef, Objection,
                      Outcome, Receipt, Verdict)
+from .solana_anchor import (ANCHOR_FORMAT, DEVNET_RPC,
+                            MEMO_PROGRAM_ID, SolanaAnchorError,
+                            SolanaAnchorProvider, anchor_memo,
+                            anchor_payload, b58decode, b58encode,
+                            build_memo_message,
+                            build_signed_memo_transaction,
+                            parse_anchor_memo)
 from .self_improve import (SkillEntry, SkillPatchProposal, SkillRegistry,
                            apply_proposal, evaluate_proposal,
                            make_bound_eval_report, make_eval_evidence)
@@ -54,5 +61,10 @@ __all__ = ["CTX_APPROVAL", "CTX_VERDICT", "AnchorProvider", "Identity",
            "verify_cycle_artifact", "write_cycle_artifact",
            "evaluate_proposal", "make_bound_eval_report", "validate_plan",
            "make_eval_evidence", "witness_check", "ed25519_sign",
+           "ANCHOR_FORMAT", "DEVNET_RPC", "MEMO_PROGRAM_ID",
+           "SolanaAnchorError", "SolanaAnchorProvider",
+           "anchor_memo", "anchor_payload", "b58decode",
+           "b58encode", "build_memo_message",
+           "build_signed_memo_transaction", "parse_anchor_memo",
            "ed25519_verify", "fingerprint", "make_skill_approval",
            "make_signed_payload", "sign_verdict_identity"]

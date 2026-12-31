@@ -8,7 +8,8 @@
     python3 -m evidence_runtime plan-demo     # plan-as-claims loop
     python3 -m evidence_runtime identity-demo # cryptographic identity loop
     python3 -m evidence_runtime checkpoint-demo # verifiable ledger loop
-    python3 -m evidence_runtime verify-bundle <bundle.json> [--fingerprint FP] [--require-signed] [--previous CP.json]
+    python3 -m evidence_runtime anchor-demo [--key KEYFILE] [--rpc URL] [--airdrop] # Solana devnet anchor loop (network)
+    python3 -m evidence_runtime verify-bundle <bundle.json> [--fingerprint FP] [--require-signed] [--previous CP.json] [--anchor-pubkey B58] [--rpc URL]
     python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json [--registry identities.jsonl]
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
@@ -36,6 +37,8 @@ from .identity import (CTX_APPROVAL, IdentityRegistry, KeyPair,
 from .ledger import ReceiptLedger
 from .memory import SemanticMemory
 from .planning import Planner
+from .solana_anchor import (DEVNET_RPC, MIN_ANCHOR_BALANCE_LAMPORTS,
+                            SolanaAnchorError, SolanaAnchorProvider)
 from .schema import (GENESIS, Action, Claim, Dispute, EvidenceRef,
                      Outcome, canonical, sha256_hex)
 from .eval_runner import TrustedEvalRunner
@@ -730,15 +733,156 @@ def run_checkpoint_demo(out=print) -> int:
     return 0
 
 
+def _anchor_demo_checkpoint():
+    """Deterministic demo checkpoint: fixed signer (public demo
+    seed, labelled, holds no authority), fixed records/clock, so
+    re-running anchor-demo with the same anchoring key is
+    idempotent instead of conflicting with its own anchor."""
+    import hashlib
+    signer = KeyPair.from_seed(hashlib.sha256(
+        b"super-zyel anchor-demo signer v1 (public demo key)"
+    ).digest())
+    stores = {
+        "receipts": _demo_records(
+            "receipts", ["claim A accepted", "claim B accepted"]),
+        "memory": _demo_records(
+            "memory", ["version=0.1.1 asserted"]),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        identities = IdentityRegistry(Path(tmp) / "identities.jsonl")
+        identities.register(
+            "operator", signer, role="human",
+            scopes=["checkpoint_sign"], timestamp=T0, genesis=True)
+        cp = create_checkpoint(
+            stores, seq=1, signer_keypair=signer,
+            signer_id="operator", identity_registry=identities,
+            expected_genesis_fingerprint=signer.fingerprint,
+            created_at=T0)
+    return cp, stores, signer
+
+
+def run_anchor_demo(out=print, *, key_path: str | None = None,
+                    rpc_url: str = DEVNET_RPC,
+                    airdrop: bool = False,
+                    keypair: KeyPair | None = None,
+                    transport=None) -> int:
+    """Solana anchoring loop (phase 4, devnet by default).
+
+    Publishes the deterministic demo checkpoint's hash as a memo
+    transaction from the anchoring key, fetches it back, and
+    verifies the proof bundle against the on-chain anchor.
+    Exit 0 only on a real anchored PASS; 1 on any failure --
+    unfunded key, faucet rate limit, RPC/network error,
+    conflicting anchor -- with the honest reason printed, never
+    a fake PASS. Mainnet endpoints are refused by the provider
+    (no CLI path enables mainnet). With no --key, a scratch
+    anchoring keypair is generated and an airdrop is requested
+    (devnet faucet permitting)."""
+    try:
+        if keypair is None and key_path is not None:
+            keypair = KeyPair.load_private(key_path)
+        scratch_key = keypair is None
+        if scratch_key:
+            keypair = KeyPair.generate()
+        provider = SolanaAnchorProvider(
+            keypair, rpc_url=rpc_url, transport=transport)
+        cp, stores, signer = _anchor_demo_checkpoint()
+        out(f"[1] anchoring key {provider.anchoring_pubkey_b58} "
+            f"on {provider.cluster} via {rpc_url}"
+            + (" (scratch keypair)" if scratch_key else ""))
+        balance = provider.balance_lamports()
+        out(f"    balance: {balance} lamports")
+        if balance < MIN_ANCHOR_BALANCE_LAMPORTS:
+            if not (airdrop or scratch_key):
+                out(f"anchor-demo: FAIL (anchoring key unfunded "
+                    f"on {provider.cluster}: {balance} lamports; "
+                    "fund it with devnet SOL or pass --airdrop; "
+                    "nothing was sent)")
+                return 1
+            out("    requesting devnet airdrop...")
+            sig = provider.request_airdrop()
+            out(f"    airdrop tx {sig}; waiting for balance...")
+            balance = provider.wait_for_balance(
+                MIN_ANCHOR_BALANCE_LAMPORTS)
+            out(f"    balance after airdrop: {balance} lamports")
+        record = provider.publish_record(cp)
+        out(f"[2] checkpoint seq {cp['seq']} hash "
+            f"{cp['hash'][:16]}... anchored on "
+            f"{provider.cluster}: tx {record['tx_signature']}"
+            + (" (already anchored, idempotent)"
+               if record.get("already_anchored") else ""))
+        out(f"    {provider.explorer_url(record['tx_signature'])}")
+        fetched = None
+        for _ in range(15):
+            fetched = provider.fetch_record(cp["seq"])
+            if fetched is not None:
+                break
+            import time as _time
+            _time.sleep(2)
+        if fetched is None:
+            out("anchor-demo: FAIL (anchor published but not yet "
+                "visible via RPC fetch; not claiming PASS)")
+            return 1
+        out(f"[3] fetched anchor back: seq {fetched['seq']} "
+            f"hash {fetched['checkpoint_hash'][:16]}... slot "
+            f"{fetched['slot']} block_time {fetched['block_time']}")
+        bundle = build_bundle(cp, stores)
+        result = verify_bundle(
+            bundle, require_signed=True,
+            anchor_provider=provider,
+            expected_anchoring_pubkey=provider.anchoring_pubkey_b58)
+        out(f"[4] bundle verify against on-chain anchor: "
+            f"{result['status']}")
+        if result["status"] != "PASS":
+            for c in result["checks"]:
+                out(f"    {c['status'].upper():4} {c['name']}: "
+                    f"{c['detail']}")
+            return 1
+        # A replaced checkpoint cannot match the anchor: verify
+        # a different (validly signed) checkpoint for the same
+        # seq against the same on-chain anchor.
+        other_stores = {
+            "receipts": _demo_records("receipts", ["other claim"]),
+            "memory": stores["memory"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            identities = IdentityRegistry(
+                Path(tmp) / "identities.jsonl")
+            identities.register(
+                "operator", signer, role="human",
+                scopes=["checkpoint_sign"], timestamp=T0,
+                genesis=True)
+            other_cp = create_checkpoint(
+                other_stores, seq=1, signer_keypair=signer,
+                signer_id="operator", identity_registry=identities,
+                expected_genesis_fingerprint=signer.fingerprint,
+                created_at=T0)
+        result = verify_bundle(
+            build_bundle(other_cp, other_stores),
+            require_signed=True, anchor_provider=provider,
+            expected_anchoring_pubkey=provider.anchoring_pubkey_b58)
+        out(f"[5] different checkpoint, same seq, vs anchor: "
+            f"{result['status']} (replacement caught)")
+        return 0 if result["status"] == "FAIL" else 1
+    except (OSError, ValueError) as exc:
+        out(f"anchor-demo: FAIL ({exc})")
+        return 1
+
+
 def run_verify_bundle(path: str, out=print, *,
                       fingerprint: str | None = None,
                       require_signed: bool = False,
-                      previous_path: str | None = None) -> int:
+                      previous_path: str | None = None,
+                      anchor_pubkey: str | None = None,
+                      rpc_url: str = DEVNET_RPC) -> int:
     """Verify a proof bundle. Exit 0 only on anchored PASS;
     3 on PASS-UNANCHORED (internally consistent but the verifier
     has no independent reason to trust the signer/history: pin
     --fingerprint and/or supply a trusted --previous checkpoint);
-    1 on FAIL. An unanchored bundle never exits 0."""
+    1 on FAIL. An unanchored bundle never exits 0. With
+    --anchor-pubkey, the checkpoint hash must also match the
+    on-chain anchor published by that anchoring key (devnet RPC
+    by default, --rpc to override; mainnet refused): missing or
+    mismatching anchor is FAIL exit 1."""
     try:
         bundle = load_bundle(path)
         previous = None
@@ -746,12 +890,18 @@ def run_verify_bundle(path: str, out=print, *,
             # Strict parse (N3): duplicate keys / absurd nesting
             # FAIL, never last-wins PASS or a RecursionError crash.
             previous = load_checkpoint(previous_path)
+        anchor_provider = None
+        if anchor_pubkey is not None:
+            anchor_provider = SolanaAnchorProvider(
+                anchoring_pubkey=anchor_pubkey, rpc_url=rpc_url)
     except (OSError, ValueError, RecursionError) as exc:
         out(f"verify-bundle {path}: FAIL (unreadable: {exc})")
         return 1
     result = verify_bundle(
         bundle, expected_fingerprint=fingerprint,
-        require_signed=require_signed, previous_checkpoint=previous)
+        require_signed=require_signed, previous_checkpoint=previous,
+        anchor_provider=anchor_provider,
+        expected_anchoring_pubkey=anchor_pubkey)
     label = result["status"]
     if not result["signed"]:
         label += " (UNSIGNED, weaker)"
@@ -854,15 +1004,28 @@ def main(argv: list[str] | None = None) -> int:
         return run_identity_demo()
     if argv == ["checkpoint-demo"]:
         return run_checkpoint_demo()
+    if argv and argv[0] == "anchor-demo":
+        flags, ok = _parse_flags(
+            argv[1:], {"--key", "--rpc"}, {"--airdrop"})
+        if ok:
+            return run_anchor_demo(
+                key_path=flags.get("--key"),
+                rpc_url=flags.get("--rpc") or DEVNET_RPC,
+                airdrop=bool(flags.get("--airdrop")))
     if argv[0] == "verify-bundle" and len(argv) >= 2:
         flags, ok = _parse_flags(
-            argv[2:], {"--fingerprint", "--previous"},
+            argv[2:],
+            {"--fingerprint", "--previous", "--anchor-pubkey",
+             "--rpc"},
             {"--require-signed"})
-        if ok:
+        if ok and ("--rpc" not in flags
+                   or "--anchor-pubkey" in flags):
             return run_verify_bundle(
                 argv[1], fingerprint=flags.get("--fingerprint"),
                 require_signed=bool(flags.get("--require-signed")),
-                previous_path=flags.get("--previous"))
+                previous_path=flags.get("--previous"),
+                anchor_pubkey=flags.get("--anchor-pubkey"),
+                rpc_url=flags.get("--rpc") or DEVNET_RPC)
     if argv[0] == "verify-cycle" and len(argv) >= 2:
         flags, ok = _parse_flags(
             argv[2:],
@@ -879,10 +1042,12 @@ def main(argv: list[str] | None = None) -> int:
     print("usage: python3 -m evidence_runtime "
           "[demo|improve-demo|eval|memory-demo|plan-demo|"
           "identity-demo|checkpoint-demo|"
+          "anchor-demo [--key KEYFILE] [--rpc URL] [--airdrop]|"
           "verify-cycle <path> [--registry identities.jsonl] "
           "[--genesis-fingerprint FP] [--anchor LEN:HEAD]|"
           "verify-bundle <path> [--fingerprint FP] "
-          "[--require-signed] [--previous checkpoint.json]]",
+          "[--require-signed] [--previous checkpoint.json] "
+          "[--anchor-pubkey B58] [--rpc URL]]",
           file=sys.stderr)
     return 2
 

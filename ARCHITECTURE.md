@@ -164,7 +164,8 @@ with a self-improvement loop — no more, and no less.
 
 Agreed 2026-12-30 after cross-checking the phase model against the
 current state. Phases 1, 2, and 3 are present in embryo; phase 4
-(anchoring) is next and deliberately not started.
+(anchoring) is present on Solana devnet, mainnet deliberately not
+enabled.
 Blockchain enters late, as a notary, never as the database: memory,
 evidence, computation, and the model stay off-chain; only identity,
 hashes, permissions, and settlement ever go on-chain. The full memory
@@ -227,13 +228,34 @@ Original data stays off-chain, encrypted, access-controlled.
    complete, and without external publication an operator can
    still withhold or wholesale-replace a checkpoint; that is
    exactly what phase 4 closes. The checkpoint hash is the exact
-   value an anchoring provider would publish; `AnchorProvider`
-   is the interface, only a local-file provider exists, and no
-   blockchain code lives in the repo.
-4. **Solana anchoring.** Periodic anchoring of ledger/memory/cycle
-   hashes, receipt verification, external timestamps, recovery.
-   Solana is the first anchoring provider because it is cheap, fast,
-   and the ecosystem this project already lives in.
+   value an anchoring provider publishes; `AnchorProvider` is
+   the interface, with a local-file provider (not external
+   publication) and the Solana provider below.
+4. **Solana anchoring** (present, devnet-proven, mainnet not
+   enabled). `solana_anchor.SolanaAnchorProvider` publishes the
+   checkpoint hash -- plus seq and signer fingerprint metadata,
+   nothing else -- as a memo transaction from a dedicated
+   anchoring key, stdlib-only (urllib JSON-RPC, hand-built legacy
+   transaction, existing Ed25519). Devnet is the default cluster;
+   a mainnet endpoint is refused without both an explicit
+   allow flag and an environment acknowledgement, and no shipped
+   CLI path enables mainnet. Publish is conflict-refusing and
+   idempotent, balance-checked before sending. Fetch pins the
+   anchoring pubkey (anyone can memo anything), parses memos
+   strictly, ignores wrong-signer/wrong-program memos, and
+   re-verifies the anchoring key's transaction signature locally
+   so a lying RPC cannot invent an anchor. `verify_bundle`
+   integration: an expected-but-absent or mismatching on-chain
+   anchor is FAIL, never plain PASS; a matching anchor from the
+   pinned pubkey is a trust anchor for a signed checkpoint. An
+   anchor proves existence of the hash by a slot and publication
+   by that key, never record truth or ledger completeness.
+   Fetch trusts the RPC endpoint's view of history unless
+   cross-checked; devnet history can reset, so a devnet anchor
+   is proof of mechanism, not a durable record. Anchoring-key
+   custody is the operator's (mode-0600 file outside the repo).
+   Checkpointing/anchoring cadence is still manual, not a
+   runtime schedule.
 5. **Decentralized agent network.** Cross-agent verification,
    reputation, dispute, and agent economy. Only meaningful once the
    earlier phases are used by people other than the builder.

@@ -30,9 +30,11 @@ python3 -m evidence_runtime memory-demo   # demo memori semantik
 python3 -m evidence_runtime plan-demo     # demo plan-as-claims
 python3 -m evidence_runtime identity-demo # demo identitas kriptografis
 python3 -m evidence_runtime checkpoint-demo # demo checkpoint + proof bundle
+python3 -m evidence_runtime anchor-demo   # demo anchor hash checkpoint ke Solana devnet (butuh network)
 python3 -m evidence_runtime verify-bundle <bundle.json> --fingerprint <fp> # verifikasi bundle, ter-anchor
+python3 -m evidence_runtime verify-bundle <bundle.json> --anchor-pubkey <b58> # verifikasi lawan anchor on-chain devnet
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
-python3 -m pytest                         # 443 tes
+python3 -m pytest                         # 461 tes
 ```
 
 Stdlib only, Python 3.11 ke atas. Nggak ada dependency aneh-aneh.
@@ -105,6 +107,14 @@ Bisa, itu fase 3: **verifiable ledger**. Semua store di runtime ini (receipt, me
 
 Dari checkpoint itu bisa diekspor **proof bundle**: isinya checkpoint plus record lengkapnya, atau bukti Merkle buat record tertentu saja. Siapa pun bisa verifikasi bundle itu sendiri pakai `verify-bundle`, tanpa server kita. Tapi "tanpa percaya kita" itu ada syaratnya, dan auditor nangkep gue ngomong terlalu pede di sini: verifier harus punya alasan independen buat percaya penandatangannya, entah fingerprint yang di-pin (`--fingerprint`) atau checkpoint sebelumnya yang sudah dia percaya (`--previous`). Tanpa anchor itu, bundle yang konsisten internal statusnya `PASS-UNANCHORED` dengan exit 3, nggak pernah PASS bersih exit 0, karena history karangan yang ditandatangani kunci yang baru dibuat semenit lalu memang konsisten, tapi bukan berarti bener. Dengan anchor: record diedit, store dipotong, store dihapus total, checkpoint lama diputar ulang, tanda tangan dipalsukan, penandatangan ganti tanpa bukti rotasi, semuanya FAIL. Bahkan bikin checkpoint-nya sendiri sekarang galak: checkpoint yang bakal FAIL di verifier sendiri, misalnya store kepotong dibanding checkpoint sebelumnya atau timestamp-nya ngawur, ditolak pas dibuat, bukan diterbitkan dulu baru ketahuan. Konsistensi prefix-nya bukti beneran gaya RFC 6962, bukan cuma head hash lama yang dipertahankan.
 
-Batas jujurnya: checkpoint membuktikan konsistensi dengan head yang dikunci, bukan kebenaran isinya. Checkpointing juga masih tindakan manual lewat API/CLI, belum ada cadence otomatis di runtime, dan cakupannya dicatat eksplisit di checkpoint-nya termasuk store yang absen. Dan selama checkpoint belum dipublikasikan ke luar (itu fase 4, anchoring), operator masih bisa menyembunyikan atau mengganti checkpoint secara keseluruhan. Yang bisa ditangkap verifier adalah inkonsistensi terhadap checkpoint atau fingerprint yang sudah dia percaya. Checkpoint tanpa tanda tangan juga ada, tapi dilabeli lebih lemah apa adanya, nggak pernah menyamar jadi yang bertanda tangan.
+Batas jujurnya: checkpoint membuktikan konsistensi dengan head yang dikunci, bukan kebenaran isinya. Checkpointing juga masih tindakan manual lewat API/CLI, belum ada cadence otomatis di runtime, dan cakupannya dicatat eksplisit di checkpoint-nya termasuk store yang absen. Checkpoint tanpa tanda tangan juga ada, tapi dilabeli lebih lemah apa adanya, nggak pernah menyamar jadi yang bertanda tangan.
 
-Satu keputusan yang dikunci: ledger tetap **chain-agnostic**. Hash checkpoint adalah nilai persis yang nanti dipublikasikan anchoring provider (rencananya Solana), tapi nggak ada kode blockchain di repo ini. Kalau provider-nya ganti, cognitive core dan trust engine nggak ikut bergerak.
+## Terus hash-nya dipublikasikan ke mana?
+
+Ke Solana, itu fase 4: **anchoring**, dan statusnya jujur aja: **devnet**. Hash checkpoint dipublish sebagai transaksi memo dari kunci anchoring khusus yang tugasnya cuma bayar fee memo. Yang naik ke chain cuma hash, nomor urut checkpoint, dan fingerprint penandatangan. Nggak ada record store, nggak ada memori, nggak ada chain-of-thought. Blockchain itu notaris, bukan database.
+
+Verifier bisa cek balik: `verify-bundle --anchor-pubkey <b58>` mengambil anchor dari chain dan mencocokkannya dengan hash checkpoint di bundle. Anchor yang diharapkan tapi nggak ada, atau hash-nya beda karena checkpoint-nya diganti, itu FAIL, bukan PASS-UNANCHORED yang disenyapkan. Dan karena siapa pun bisa memo apa pun, yang dihitung cuma memo yang ditandatangani kunci anchoring yang di-pin verifier; signature-nya diverifikasi ulang lokal dari transaksi yang dideskripsikan RPC, jadi RPC yang bohong nggak bisa mengarang anchor tanpa kunci privatnya. Publish juga galak: anchor konflik buat nomor urut yang sama ditolak sebelum fee kebakar, anchor yang sama persis idempotent, kunci yang belum terdanai gagal dengan pesan jelas, bukan klaim setengah jadi.
+
+Batas jujurnya: anchor membuktikan hash itu sudah ada pada slot sekian dan dipublish kunci anchoring, bukan membuktikan isinya benar. Fetch tetap percaya pandangan RPC soal riwayat, kecuali dicek silang ke endpoint atau explorer lain. Devnet juga bisa reset, jadi anchor devnet itu bukti mekanisme, bukan catatan abadi. Mainnet sengaja belum diaktifkan: endpoint mainnet ditolak kecuali ada pengakuan eksplisit ganda, dan nggak ada jalur CLI yang menyalakannya. Kustodi kunci anchoring tanggung jawab operator, file kunci mode 0600 di luar repo, nggak pernah di-commit.
+
+Satu keputusan yang dikunci: ledger tetap **chain-agnostic**. Solana cuma satu anchoring provider di belakang interface. Kalau provider-nya ganti, cognitive core dan trust engine nggak ikut bergerak.

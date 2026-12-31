@@ -78,11 +78,13 @@ explicit absent markers for known-but-missing store files instead of
 silently skipping them, so deleting a store file is visible in the
 next checkpoint rather than clean.
 
-Chain-agnostic anchoring (phase 4, NOT implemented here): a
-checkpoint's ``hash`` is the exact 32-byte value a future anchoring
-provider (e.g. Solana) would publish. ``AnchorProvider`` is the
-protocol; only ``LocalFileAnchorProvider`` exists. No blockchain code
-lives in this module.
+Chain-agnostic anchoring (phase 4): a checkpoint's ``hash`` is the
+exact value an anchoring provider publishes. ``AnchorProvider`` is
+the protocol; ``LocalFileAnchorProvider`` (not external
+publication) lives here, and ``solana_anchor.SolanaAnchorProvider``
+publishes the hash as a Solana memo (devnet by default, mainnet
+refused without explicit double acknowledgement). No blockchain
+code lives in THIS module; the ledger stays chain-agnostic.
 
 Honest limits: a checkpoint proves consistency with committed heads,
 never the truth of the records (producer authenticity, H4, is
@@ -92,7 +94,10 @@ only as trustworthy as the fingerprint anchoring above (this module
 does not consult an identity registry at verify time). Without
 external publication (phase 4) an operator can withhold or wholesale-
 replace a checkpoint; the verifier catches inconsistency against a
-checkpoint/fingerprint it already trusts, and nothing more. Format v2
+checkpoint/fingerprint it already trusts, and nothing more, unless
+it also checks the externally published anchor (phase 4,
+``anchor_provider=``), which catches wholesale replacement for an
+anchored seq. Format v2
 roots/checkpoints are not compatible with v1 (pre-1.0, no v1 bundles
 were ever published).
 """
@@ -982,18 +987,36 @@ def verify_exit_code(result: dict) -> int:
 
 def verify_bundle(bundle, *, expected_fingerprint: str | None = None,
                   previous_checkpoint: dict | None = None,
-                  require_signed: bool = False) -> dict:
+                  require_signed: bool = False,
+                  anchor_provider=None,
+                  expected_anchoring_pubkey: str | None = None,
+                  ) -> dict:
     """Independent verification. Returns {status, signed, anchored,
     signer_id, signer_fingerprint, checks} where status is PASS,
     PASS-UNANCHORED, or FAIL (see module docstring for the exact
     anchoring rules). ``previous_checkpoint`` must be a copy the
     VERIFIER trusts; the bundle's embedded copy earns no continuity
-    or anchoring credit. Never raises on bundle content."""
+    or anchoring credit. Never raises on bundle content.
+
+    Phase 4: ``anchor_provider`` (duck-typed AnchorProvider with
+    ``fetch_record(seq)`` / ``fetch(seq)`` and
+    ``anchoring_pubkey_b58``) makes the verifier check the
+    checkpoint hash against the externally published anchor for
+    its seq. When an anchor is expected, a missing or mismatching
+    anchor is FAIL -- never a plain PASS, never silently
+    downgraded. A matching anchor from the pinned anchoring
+    pubkey (``expected_anchoring_pubkey``, base58) is itself a
+    trust anchor for a signed checkpoint: the hash provably
+    existed by the anchor's slot and cannot be wholesale-replaced
+    for that seq without detection. It still proves existence,
+    not record truth."""
     try:
         return _verify_bundle(
             bundle, expected_fingerprint=expected_fingerprint,
             previous_checkpoint=previous_checkpoint,
-            require_signed=require_signed)
+            require_signed=require_signed,
+            anchor_provider=anchor_provider,
+            expected_anchoring_pubkey=expected_anchoring_pubkey)
     except Exception as exc:  # fail closed on adversarial input
         return {"status": "FAIL", "signed": False, "anchored": False,
                 "signer_id": None, "signer_fingerprint": None,
@@ -1012,7 +1035,9 @@ def _fail_result(checks, signed=False, signer_id=None,
 
 
 def _verify_bundle(bundle, *, expected_fingerprint,
-                   previous_checkpoint, require_signed) -> dict:
+                   previous_checkpoint, require_signed,
+                   anchor_provider=None,
+                   expected_anchoring_pubkey=None) -> dict:
     checks = []
     if not isinstance(bundle, dict) or set(bundle) != {
             "format", "checkpoint", "previous_checkpoint", "stores"} \
@@ -1351,10 +1376,84 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                     "an exact prefix" if ok else
                     "no valid consistency proof vs trusted "
                     "previous checkpoint"))
+    # Phase 4 external anchor: expected means required. Missing,
+    # mismatching, wrong-pubkey, or provider-error anchors FAIL;
+    # they never degrade to PASS-UNANCHORED, because the verifier
+    # explicitly asked for the on-chain check.
+    anchor_ok = False
+    anchor_detail = None
+    if expected_anchoring_pubkey is not None \
+            and anchor_provider is None:
+        checks.append(_check(
+            "checkpoint:onchain_anchor", False,
+            "expected_anchoring_pubkey supplied without an "
+            "anchor_provider: the on-chain check cannot run"))
+    elif anchor_provider is not None:
+        provider_pubkey = getattr(
+            anchor_provider, "anchoring_pubkey_b58", None)
+        if expected_anchoring_pubkey is not None and (
+                not isinstance(expected_anchoring_pubkey, str)
+                or provider_pubkey != expected_anchoring_pubkey):
+            checks.append(_check(
+                "checkpoint:onchain_anchor", False,
+                "anchor provider pubkey does not match the "
+                "pinned anchoring pubkey; refusing its anchors"))
+        else:
+            try:
+                fetch_record = getattr(
+                    anchor_provider, "fetch_record", None)
+                if callable(fetch_record):
+                    record = fetch_record(cp["seq"])
+                else:
+                    anchored_hash = anchor_provider.fetch(cp["seq"])
+                    record = None if anchored_hash is None else {
+                        "seq": cp["seq"],
+                        "checkpoint_hash": anchored_hash,
+                        "signer_fingerprint": signer_fp,
+                        "anchoring_pubkey": provider_pubkey}
+            except Exception as exc:
+                record = None
+                checks.append(_check(
+                    "checkpoint:onchain_anchor", False,
+                    f"anchor lookup failed closed: "
+                    f"{type(exc).__name__}: {exc}"))
+            if record is None and not any(
+                    c["name"] == "checkpoint:onchain_anchor"
+                    and c["status"] == "fail" for c in checks):
+                checks.append(_check(
+                    "checkpoint:onchain_anchor", False,
+                    f"no on-chain anchor for seq {cp['seq']} from "
+                    f"anchoring pubkey {provider_pubkey}; an "
+                    "expected anchor that is absent is FAIL, "
+                    "never a plain PASS"))
+            elif record is not None:
+                record_ok = isinstance(record, dict) \
+                    and record.get("seq") == cp["seq"] \
+                    and record.get("checkpoint_hash") == cp["hash"] \
+                    and record.get("signer_fingerprint") == signer_fp \
+                    and (expected_anchoring_pubkey is None
+                         or record.get("anchoring_pubkey")
+                         == expected_anchoring_pubkey)
+                anchor_ok = bool(record_ok)
+                if record_ok:
+                    anchor_detail = (
+                        f"on-chain anchor matches checkpoint hash "
+                        f"for seq {cp['seq']} (cluster "
+                        f"{record.get('cluster')}, tx "
+                        f"{record.get('tx_signature')}, slot "
+                        f"{record.get('slot')}); existence by that "
+                        "slot proven, record truth not proven")
+                checks.append(_check(
+                    "checkpoint:onchain_anchor", anchor_ok,
+                    anchor_detail or
+                    "on-chain anchor does not match this "
+                    "checkpoint (seq/hash/signer/pubkey mismatch); "
+                    "a replaced checkpoint is exactly what the "
+                    "anchor exists to catch"))
     failed = any(c["status"] == "fail" for c in checks)
     anchored = bool(
         signed and signature_ok and not failed and (
-            continuity_ok
+            continuity_ok or anchor_ok
             or (pinned and (cp["seq"] == 1 or prev is not None))))
     if failed:
         status = "FAIL"
@@ -1390,6 +1489,8 @@ def _verify_bundle(bundle, *, expected_fingerprint,
             "anchored by " + (
                 "signer continuity vs trusted previous checkpoint"
                 if continuity_ok else
+                "on-chain anchor from pinned anchoring pubkey"
+                if anchor_ok and not pinned else
                 "pinned signer fingerprint")))
     return {"status": status, "signed": signed,
             "anchored": anchored, "signer_id": signer_id,
@@ -1615,7 +1716,10 @@ class AnchorProvider(Protocol):
     """Phase 4 interface. publish() anchors a checkpoint hash
     externally; fetch() returns the anchored hash for a seq, or
     None. The checkpoint hash is the exact value published -- the
-    ledger itself never moves on-chain and stays chain-agnostic."""
+    ledger itself never moves on-chain and stays chain-agnostic.
+    Implementations: LocalFileAnchorProvider (below, NOT external
+    publication) and solana_anchor.SolanaAnchorProvider (Solana
+    memo, devnet by default)."""
 
     def publish(self, checkpoint: dict) -> str: ...
     def fetch(self, seq: int) -> str | None: ...

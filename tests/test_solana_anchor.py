@@ -8,7 +8,10 @@ re-verification paths. The live devnet test is opt-in via
 SUPER_ZYEL_LIVE_DEVNET=1 and skipped otherwise.
 """
 import base64
+import json
 import os
+import threading
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -991,6 +994,245 @@ def test_anchor_demo_extra_args_usage_error():
     assert main(["anchor-demo", "--bogus"]) == 2
     assert main(["verify-bundle", "a.json", "--rpc",
                  "https://api.devnet.solana.com"]) == 2
+
+
+# ------------------------------------------- audit 269a036 N1/N2/N3/L1
+def test_duck_declaring_external_without_evidence_no_credit(
+        chain, anchor_key, checkpoint):
+    # N1: external_publication is self-declared; a fabricated
+    # record (even with explicit anchored status + binding)
+    # earns no anchored credit without verifiable evidence.
+    cp, stores, signer = checkpoint
+    bundle = build_bundle(cp, stores)
+    pubkey = b58encode(anchor_key.public_key)
+
+    class Duck:
+        anchor_kind = "solana-onchain"
+        external_publication = True
+        anchoring_pubkey_b58 = pubkey
+
+        def fetch_record(self, seq):
+            return {"seq": seq, "checkpoint_hash": cp["hash"],
+                    "signer_fingerprint": signer.fingerprint,
+                    "anchoring_pubkey": pubkey,
+                    "status": "anchored",
+                    "cluster_binding": "genesis-bound",
+                    "genesis_hash": DEVNET_GENESIS_HASH,
+                    "cluster": "devnet",
+                    "tx_signature": "FAKE", "slot": 123}
+
+    result = verify_bundle(
+        bundle, require_signed=True, anchor_provider=Duck(),
+        expected_anchoring_pubkey=pubkey)
+    assert result["status"] == "PASS-UNANCHORED", result["checks"]
+    assert result["anchored"] is False
+    details = " ".join(c["detail"] for c in result["checks"])
+    assert "on-chain anchor matches" not in details
+    assert "no anchored credit" in details
+
+
+def test_duck_with_verifiable_evidence_credited(
+        chain, anchor_key, checkpoint):
+    # N1 evidence path: a record carrying the signed message +
+    # memo, re-verified by verify_bundle against the pin,
+    # earns credit even from an unrecognised provider type.
+    cp, stores, signer = checkpoint
+    prov = provider(chain, anchor_key)
+    prov.publish_record(cp)
+    real = prov.fetch_record(1)
+    assert real["evidence"]["memo"] == anchor_memo(
+        cp, DEVNET_GENESIS_HASH)
+
+    class Duck:
+        anchor_kind = "solana-onchain"
+        external_publication = True
+        anchoring_pubkey_b58 = prov.anchoring_pubkey_b58
+
+        def fetch_record(self, seq):
+            return dict(real)
+
+    result = verify_bundle(
+        build_bundle(cp, stores), require_signed=True,
+        anchor_provider=Duck(),
+        expected_anchoring_pubkey=prov.anchoring_pubkey_b58)
+    assert result["status"] == "PASS", result["checks"]
+    assert result["anchored"] is True
+    # Tampered evidence: signature swapped -> no credit.
+    forged = dict(real)
+    forged["evidence"] = {
+        **real["evidence"],
+        "signature_b58": b58encode(b"\x09" * 64)}
+    forged["tx_signature"] = forged["evidence"]["signature_b58"]
+
+    class ForgedDuck(Duck):
+        def fetch_record(self, seq):
+            return dict(forged)
+
+    result = verify_bundle(
+        build_bundle(cp, stores), require_signed=True,
+        anchor_provider=ForgedDuck(),
+        expected_anchoring_pubkey=prov.anchoring_pubkey_b58)
+    assert result["status"] == "PASS-UNANCHORED"
+    assert result["anchored"] is False
+
+
+def test_recognised_provider_record_missing_status_or_binding_fails(
+        chain, anchor_key, checkpoint):
+    # N1 siblings: no default-anchored, no absent binding.
+    cp, stores, signer = checkpoint
+    prov = provider(chain, anchor_key)
+    prov.publish_record(cp)
+    real = prov.fetch_record(1)
+    for drop in ("status", "cluster_binding"):
+        broken = {k: v for k, v in real.items() if k != drop}
+        prov.fetch_record = lambda seq, b=broken: dict(b)
+        result = verify_bundle(
+            build_bundle(cp, stores), require_signed=True,
+            anchor_provider=prov,
+            expected_anchoring_pubkey=prov.anchoring_pubkey_b58)
+        assert result["status"] == "FAIL", (drop, result["checks"])
+
+
+def test_pending_persists_across_provider_instances(
+        chain, anchor_key, checkpoint, tmp_path):
+    # N2: new provider/process reconciles from persisted
+    # pending state instead of paying a second fee.
+    cp, _, _ = checkpoint
+    pending = tmp_path / "anchor-pending.json"
+    chain.confirm_mode = "never"
+    first = provider(chain, anchor_key, confirm_attempts=2,
+                     pending_state_path=pending)
+    record = first.publish_record(cp)
+    assert record["status"] == "submitted-unconfirmed"
+    assert chain.sent == 1
+    assert pending.exists()
+    assert oct(pending.stat().st_mode)[-3:] == "600"
+    # New instance, still unconfirmed: no second send.
+    second = provider(chain, anchor_key, confirm_attempts=2,
+                      pending_state_path=pending)
+    record = second.publish_record(cp)
+    assert record["status"] == "submitted-unconfirmed"
+    assert chain.sent == 1
+    # Confirms: third instance reconciles to anchored, still
+    # one fee, pending cleared.
+    chain.confirm_mode = "confirmed"
+    chain.dropped.clear()
+    third = provider(chain, anchor_key, confirm_attempts=2,
+                     pending_state_path=pending)
+    record = third.publish_record(cp)
+    assert record["status"] == "anchored"
+    assert chain.sent == 1
+    state = json.loads(pending.read_text())
+    assert state["entries"] == {}
+
+
+def test_corrupt_or_symlinked_pending_fails_before_fee(
+        chain, anchor_key, checkpoint, tmp_path):
+    cp, _, _ = checkpoint
+    pending = tmp_path / "anchor-pending.json"
+    pending.write_text("{not json")
+    prov = provider(chain, anchor_key, pending_state_path=pending)
+    with pytest.raises(SolanaAnchorError, match="pending"):
+        prov.publish_record(cp)
+    assert chain.sent == 0
+    pending.unlink()
+    target = tmp_path / "elsewhere.json"
+    target.write_text("{}")
+    pending.symlink_to(target)
+    prov = provider(chain, anchor_key, pending_state_path=pending)
+    with pytest.raises(SolanaAnchorError, match="symlink"):
+        prov.publish_record(cp)
+    assert chain.sent == 0
+
+
+def test_parallel_conflicting_publishes_only_one_anchors(
+        chain, anchor_key, checkpoint, tmp_path):
+    # N3: barrier-synchronised racers, same key+seq, different
+    # hashes: exactly one anchors, the other is refused, one
+    # fee total, seq not poisoned.
+    cp, stores, signer = checkpoint
+    other_stores = {"receipts": records("receipts", ["other"]),
+                    "memory": stores["memory"]}
+    registry = IdentityRegistry(tmp_path / "ids2.jsonl")
+    registry.register("operator", signer, role="human",
+                      scopes=["checkpoint_sign"], timestamp=NOW,
+                      genesis=True)
+    other = create_checkpoint(
+        other_stores, seq=1, signer_keypair=signer,
+        signer_id="operator", identity_registry=registry,
+        expected_genesis_fingerprint=signer.fingerprint,
+        created_at=NOW)
+    pending = tmp_path / "anchor-pending.json"
+    barrier = threading.Barrier(2)
+    results, errors = {}, {}
+
+    def run(name, target):
+        prov = provider(chain, anchor_key,
+                        pending_state_path=pending)
+        barrier.wait(timeout=10)
+        try:
+            results[name] = prov.publish_record(target)
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            errors[name] = exc
+
+    threads = [threading.Thread(target=run, args=("a", cp)),
+               threading.Thread(target=run, args=("b", other))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert len(results) == 1, (results, errors)
+    assert len(errors) == 1
+    assert isinstance(next(iter(errors.values())),
+                      SolanaAnchorError)
+    assert chain.sent == 1
+    winner = next(iter(results.values()))
+    assert winner["status"] == "anchored"
+    fetched = provider(chain, anchor_key).fetch_record(1)
+    assert fetched["checkpoint_hash"] == \
+        winner["checkpoint_hash"]
+
+
+def test_publish_lockfile_stale_stolen_fresh_times_out(
+        chain, anchor_key, checkpoint, tmp_path):
+    cp, _, _ = checkpoint
+    pending = tmp_path / "anchor-pending.json"
+    lock = tmp_path / "anchor-pending.json.lock"
+    lock.write_text("99999 0\n")
+    old = time.time() - 3600
+    os.utime(lock, (old, old))
+    prov = provider(chain, anchor_key, pending_state_path=pending,
+                    lock_stale_seconds=60)
+    assert prov.publish_record(cp)["status"] == "anchored"
+    assert not lock.exists()  # released
+    # Fresh lock held by "another process": bounded wait, then
+    # refuse before any fee.
+    lock.write_text("99999 now\n")
+    prov = provider(chain, anchor_key, pending_state_path=pending,
+                    lock_timeout_seconds=0.2,
+                    lock_stale_seconds=3600)
+    with pytest.raises(SolanaAnchorError, match="publish lock"):
+        prov.publish_record(cp)
+    assert chain.sent == 1
+
+
+def test_intra_tx_v1_v2_same_anchor_idempotent(
+        chain, anchor_key, checkpoint):
+    # L1: v1+v2 memos for the same hash/fingerprint in one tx
+    # is the migration shape, not a conflict; genesis-bound
+    # v2 wins the label. Different hash still fails (A6).
+    cp, _, signer = checkpoint
+    legacy = canonical({
+        "format": LEGACY_ANCHOR_FORMAT, "seq": 1,
+        "checkpoint_hash": cp["hash"],
+        "signer_fingerprint": signer.fingerprint})
+    chain.inject(_two_memo_tx(
+        anchor_key, [legacy, anchor_memo(cp, DEVNET_GENESIS_HASH)]))
+    prov = provider(chain, anchor_key)
+    fetched = prov.fetch_record(1)
+    assert fetched["checkpoint_hash"] == cp["hash"]
+    assert fetched["cluster_binding"] == "genesis-bound"
+    assert fetched["anchor_format"] != LEGACY_ANCHOR_FORMAT
 
 
 @pytest.mark.skipif(

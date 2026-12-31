@@ -103,6 +103,7 @@ were ever published).
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -978,6 +979,90 @@ def _warn(name, detail):
     return {"name": name, "status": "warn", "detail": detail}
 
 
+# ------------------------------------------------- anchor evidence (N1)
+# Anchored credit must rest on something the provider cannot
+# merely assert (audit 269a036 N1): either the provider is the
+# recognised SolanaAnchorProvider type (whose fetch re-verifies
+# the anchoring key's signature locally), or the record carries
+# evidence -- the signed transaction message + signature + memo
+# -- that THIS verifier re-checks against the pinned pubkey.
+# ``external_publication = True`` on an arbitrary object is an
+# assertion, not publication, and earns no credit by itself.
+_B58_ALPHABET = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+                 "abcdefghijkmnopqrstuvwxyz")
+_B58_INDEX = {c: i for i, c in enumerate(_B58_ALPHABET)}
+
+
+def _b58decode(text):
+    if not isinstance(text, str) or not text or \
+            any(c not in _B58_INDEX for c in text):
+        raise ValueError("invalid base58")
+    zeros = len(text) - len(text.lstrip("1"))
+    n = 0
+    for c in text:
+        n = n * 58 + _B58_INDEX[c]
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\x00" * zeros + body
+
+
+def _recognised_solana_provider(provider) -> bool:
+    """Exact-type recognition without importing solana_anchor
+    (which imports this module). A subclass or duck object is
+    NOT recognised; it must carry verifiable evidence instead."""
+    cls = type(provider)
+    return cls.__module__ == "evidence_runtime.solana_anchor" \
+        and cls.__qualname__ == "SolanaAnchorProvider"
+
+
+def _anchor_evidence_ok(record, cp, signer_fp,
+                        expected_anchoring_pubkey) -> bool:
+    """Re-verify record-carried anchor evidence: the anchoring
+    key's Ed25519 signature over the transaction message, the
+    memo inside that message, and the memo's binding to this
+    checkpoint (seq/hash/signer, genesis for v2). Anything
+    missing or mismatched is not evidence."""
+    try:
+        evidence = record.get("evidence")
+        if not isinstance(evidence, dict):
+            return False
+        message = base64.b64decode(
+            evidence["message_b64"], validate=True)
+        signature = _b58decode(evidence["signature_b58"])
+        memo = evidence["memo"]
+        pubkey = _b58decode(expected_anchoring_pubkey)
+        if len(pubkey) != 32 or len(signature) != 64 \
+                or not message or len(message) > 1232 \
+                or not isinstance(memo, str):
+            return False
+        if pubkey not in message:
+            return False
+        if not ed25519_verify(pubkey, message, signature):
+            return False
+        if record.get("tx_signature") != evidence["signature_b58"]:
+            return False
+        payload = strict_json(memo.encode("utf-8"))
+        if not isinstance(payload, dict) \
+                or canonical(payload) != memo \
+                or memo.encode("utf-8") not in message:
+            return False
+        if payload.get("seq") != cp["seq"] \
+                or payload.get("checkpoint_hash") != cp["hash"] \
+                or payload.get("signer_fingerprint") != signer_fp:
+            return False
+        binding = record.get("cluster_binding")
+        if payload.get("format") == "super-zyel/anchor v2":
+            return binding == "genesis-bound" \
+                and payload.get("genesis_hash") \
+                == record.get("genesis_hash") \
+                and isinstance(record.get("genesis_hash"), str)
+        if payload.get("format") == "super-zyel/anchor v1":
+            return binding == "legacy-unbound" \
+                and "genesis_hash" not in payload
+        return False
+    except Exception:
+        return False
+
+
 def verify_exit_code(result: dict) -> int:
     """CLI exit mapping: PASS=0, FAIL=1, PASS-UNANCHORED=3 (distinct
     from usage errors; unanchored is never success)."""
@@ -1001,10 +1086,14 @@ def verify_bundle(bundle, *, expected_fingerprint: str | None = None,
     Phase 4: ``anchor_provider`` plus a verifier-pinned
     ``expected_anchoring_pubkey`` (base58) makes the verifier
     check the checkpoint hash against the externally published
-    anchor for its seq. Anchored credit requires BOTH the pin
-    and a provider declaring ``external_publication`` (audit
-    A4): an unpinned provider, a local file, or an unidentified
-    duck-typed object earns at most PASS-UNANCHORED with the
+    anchor for its seq. Anchored credit requires the pin AND proof
+    the provider cannot merely assert (audits A4, 269a036 N1):
+    the recognised SolanaAnchorProvider type, or record-carried
+    evidence (signed message + memo) this verifier re-checks
+    against the pinned pubkey. A self-declared
+    ``external_publication`` flag, an unpinned provider, a local
+    file, or an unidentified duck-typed object earns at most
+    PASS-UNANCHORED with the
     reason labelled, and is never described as on-chain. When
     a pin is supplied the anchor is expected: missing,
     mismatching, unconfirmed, or provider-error anchors are
@@ -1380,16 +1469,22 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                     "an exact prefix" if ok else
                     "no valid consistency proof vs trusted "
                     "previous checkpoint"))
-    # Phase 4 external anchor (audit c1bbc1f A4): anchored
-    # credit requires BOTH a verifier-pinned anchoring pubkey
-    # AND a provider that declares itself external publication.
-    # An unpinned provider -- local file, duck-typed object,
-    # even a real Solana provider whose pubkey the verifier did
-    # not pin -- earns no anchored credit and is labelled as
-    # such; provider-supplied identity is assertion, not anchor.
-    # When a pin IS supplied, the anchor is expected: missing,
-    # mismatching, wrong-pubkey, unconfirmed, or provider-error
-    # anchors FAIL, never degrade to PASS-UNANCHORED.
+    # Phase 4 external anchor (audits c1bbc1f A4, 269a036 N1):
+    # anchored credit requires a verifier-pinned anchoring
+    # pubkey AND proof the provider cannot merely assert --
+    # either the recognised SolanaAnchorProvider type (its
+    # fetch re-verifies the anchoring signature locally) or
+    # record-carried evidence this verifier re-checks itself.
+    # ``external_publication = True`` declared by an arbitrary
+    # duck object earns nothing. A record without an explicit
+    # confirmed status, or without a cluster binding, is never
+    # credited as anchored by default. When a pin IS supplied
+    # and the provider is recognised/evidence-bearing, the
+    # anchor is expected: missing, mismatching, unconfirmed,
+    # or provider-error anchors FAIL. An unrecognised provider
+    # with no verifiable evidence earns at most
+    # PASS-UNANCHORED, labelled; a known non-external provider
+    # (local file) presented against a pin FAILs.
     anchor_ok = False
     anchor_detail = None
     if expected_anchoring_pubkey is not None \
@@ -1403,8 +1498,7 @@ def _verify_bundle(bundle, *, expected_fingerprint,
             anchor_provider, "anchoring_pubkey_b58", None)
         provider_kind = getattr(
             anchor_provider, "anchor_kind", None)
-        external = getattr(
-            anchor_provider, "external_publication", None) is True
+        recognised = _recognised_solana_provider(anchor_provider)
         if expected_anchoring_pubkey is None:
             checks.append(_warn(
                 "checkpoint:external_anchor",
@@ -1424,13 +1518,16 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                 "checkpoint:onchain_anchor", False,
                 "anchor provider pubkey does not match the "
                 "pinned anchoring pubkey; refusing its anchors"))
-        elif not external:
+        elif provider_kind == "local-file" or (
+                not recognised and getattr(
+                    anchor_provider, "external_publication",
+                    None) is not True):
             checks.append(_check(
                 "checkpoint:onchain_anchor", False,
                 f"anchor provider kind "
-                f"{provider_kind or 'unidentified'} does not "
-                "declare external publication; a local file or "
-                "unidentified provider is never credited as an "
+                f"{provider_kind or 'unidentified'} is not "
+                "external publication; a local file or "
+                "undeclared provider is never credited as an "
                 "on-chain anchor"))
         else:
             record = None
@@ -1441,26 +1538,47 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                 if callable(fetch_record):
                     record = fetch_record(cp["seq"])
                 else:
-                    anchored_hash = anchor_provider.fetch(cp["seq"])
-                    record = None if anchored_hash is None else {
-                        "seq": cp["seq"],
-                        "checkpoint_hash": anchored_hash,
-                        "signer_fingerprint": signer_fp,
-                        "anchoring_pubkey": provider_pubkey}
+                    record = None
             except Exception as exc:
                 lookup_failed = True
                 checks.append(_check(
                     "checkpoint:onchain_anchor", False,
                     f"anchor lookup failed closed: "
                     f"{type(exc).__name__}: {exc}"))
-            if record is None and not lookup_failed:
-                checks.append(_check(
-                    "checkpoint:onchain_anchor", False,
-                    f"no on-chain anchor for seq {cp['seq']} from "
-                    f"pinned anchoring pubkey "
-                    f"{expected_anchoring_pubkey}; an expected "
-                    "anchor that is absent is FAIL, never a "
-                    "plain PASS"))
+            evidence_ok = isinstance(record, dict) and \
+                _anchor_evidence_ok(
+                    record, cp, signer_fp,
+                    expected_anchoring_pubkey)
+            if record is not None and not recognised \
+                    and not evidence_ok:
+                # Self-declared external publication with no
+                # evidence the verifier can check: assertion,
+                # not anchor (N1). Labelled, never credited,
+                # and never described as on-chain.
+                checks.append(_warn(
+                    "checkpoint:external_anchor",
+                    "unrecognised anchor provider "
+                    f"(kind {provider_kind or 'unidentified'}) "
+                    "returned a record without verifiable "
+                    "evidence (signed message + memo checked "
+                    "against the pinned pubkey): "
+                    "self-declared external publication earns "
+                    "no anchored credit"))
+            elif record is None and not lookup_failed:
+                if recognised:
+                    checks.append(_check(
+                        "checkpoint:onchain_anchor", False,
+                        f"no on-chain anchor for seq {cp['seq']} "
+                        f"from pinned anchoring pubkey "
+                        f"{expected_anchoring_pubkey}; an "
+                        "expected anchor that is absent is FAIL, "
+                        "never a plain PASS"))
+                else:
+                    checks.append(_warn(
+                        "checkpoint:external_anchor",
+                        "unrecognised anchor provider returned "
+                        "no record and no verifiable evidence: "
+                        "no anchored credit"))
             elif record is not None:
                 record_ok = isinstance(record, dict) \
                     and record.get("seq") == cp["seq"] \
@@ -1468,16 +1586,19 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                     and record.get("signer_fingerprint") == signer_fp \
                     and record.get("anchoring_pubkey") \
                     == expected_anchoring_pubkey \
-                    and record.get("status", "anchored") == "anchored"
+                    and record.get("status") == "anchored" \
+                    and record.get("cluster_binding") in (
+                        "genesis-bound", "legacy-unbound") \
+                    and (recognised or evidence_ok)
                 anchor_ok = bool(record_ok)
                 if record_ok:
                     binding = record.get("cluster_binding")
                     anchor_detail = (
                         (f"on-chain anchor matches checkpoint hash "
-                         if provider_kind == "solana-onchain" else
-                         f"external anchor (provider kind "
-                         f"{provider_kind}) matches checkpoint "
-                         "hash ")
+                         if recognised else
+                         "externally anchored record with "
+                         "verifier-checked evidence matches "
+                         "checkpoint hash ")
                         + f"for seq {cp['seq']} (cluster "
                         f"{record.get('cluster')}, cluster source "
                         f"{record.get('cluster_source')}, tx "
@@ -1493,10 +1614,11 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                 checks.append(_check(
                     "checkpoint:onchain_anchor", anchor_ok,
                     anchor_detail or
-                    "on-chain anchor does not match this "
-                    "checkpoint (seq/hash/signer/pubkey/status "
-                    "mismatch); a replaced checkpoint is exactly "
-                    "what the anchor exists to catch"))
+                    "anchor does not match this checkpoint "
+                    "(seq/hash/signer/pubkey/explicit-anchored-"
+                    "status/cluster-binding mismatch); a "
+                    "replaced checkpoint is exactly what the "
+                    "anchor exists to catch"))
     failed = any(c["status"] == "fail" for c in checks)
     anchored = bool(
         signed and signature_ok and not failed and (
@@ -1529,6 +1651,11 @@ def _verify_bundle(bundle, *, expected_fingerprint,
             reasons.append(
                 "anchor provider supplied without a pinned "
                 "anchoring pubkey earns no anchored credit")
+        elif anchor_provider is not None and not anchor_ok:
+            reasons.append(
+                "anchor provider earned no anchored credit "
+                "(unrecognised type and no verifier-checked "
+                "evidence)")
         checks.append(_warn(
             "checkpoint:anchor",
             "UNANCHORED: " + "; ".join(reasons or

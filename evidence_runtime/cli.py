@@ -784,8 +784,16 @@ def run_anchor_demo(out=print, *, key_path: str | None = None,
         scratch_key = keypair is None
         if scratch_key:
             keypair = KeyPair.generate()
+        # Pending submissions persist next to the anchoring
+        # key file so a re-run reconciles instead of paying a
+        # second fee (audit 269a036 N2); scratch keys get a
+        # scratch pending file beside the CWD-free temp name.
+        pending_path = (
+            f"{key_path}.anchor-pending.json"
+            if key_path is not None else None)
         provider = SolanaAnchorProvider(
-            keypair, rpc_url=rpc_url, transport=transport)
+            keypair, rpc_url=rpc_url, transport=transport,
+            pending_state_path=pending_path)
         cp, stores, signer = _anchor_demo_checkpoint()
         # Cluster identity from the endpoint's genesis hash,
         # never from the URL (audit A1).

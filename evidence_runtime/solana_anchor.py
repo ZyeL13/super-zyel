@@ -58,9 +58,18 @@ Safety rails:
     as search-incomplete; it never reads as "no anchor exists".
   * publish() reports ``anchored`` only after the transaction
     is observed confirmed (audit A2). Until then the record is
-    labelled ``submitted-unconfirmed``, and republishing through
-    the same provider reconciles the pending submission before
-    paying a second fee.
+    labelled ``submitted-unconfirmed``. The pending submission
+    is persisted (``pending_state_path``; the CLI defaults it
+    next to the anchoring key file) BEFORE the transaction is
+    sent, so a new provider/process reconciles it before paying
+    a second fee (audit 269a036 N2). A corrupted pending file
+    fails closed before any fee.
+  * Publish check+send is serialised (audit 269a036 N3): an
+    in-process lock per anchoring pubkey, plus a cross-process
+    lockfile beside the pending state when one is configured,
+    and a post-send conflict re-check so a poisoned seq is
+    surfaced at publish time instead of both racers reporting
+    anchored.
   * Balance is checked before sending; an unfunded anchoring
     key fails with a clear error, never a half-sent claim.
   * Airdrop helper is devnet/testnet only and reports faucet
@@ -94,7 +103,9 @@ import base64
 import json
 import os
 import re
+import threading
 import time
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -152,6 +163,21 @@ class SolanaAnchorSearchIncomplete(SolanaAnchorError):
     key's history, so absence/conflict-freedom is unproven.
     Publish and verify must fail on this, never treat it as
     "no anchor exists" (audit A3)."""
+
+
+PENDING_FORMAT = "super-zyel/anchor-pending v1"
+# In-process publish serialisation per anchoring pubkey (audit
+# 269a036 N3): two providers/threads in one process cannot race
+# check+send for the same key. Cross-process serialisation uses
+# the pending-state lockfile when a pending path is configured.
+_PUBLISH_LOCKS: dict[str, threading.RLock] = {}
+_PUBLISH_LOCKS_GUARD = threading.Lock()
+
+
+def _publish_lock(pubkey_b58: str) -> threading.RLock:
+    with _PUBLISH_LOCKS_GUARD:
+        return _PUBLISH_LOCKS.setdefault(
+            pubkey_b58, threading.RLock())
 
 
 # ------------------------------------------------------------- base58
@@ -405,6 +431,9 @@ class SolanaAnchorProvider:
                  DEFAULT_MAX_SEARCH_SIGNATURES,
                  confirm_attempts: int = 30,
                  confirm_delay_seconds: float = 2.0,
+                 pending_state_path=None,
+                 lock_timeout_seconds: float = 180.0,
+                 lock_stale_seconds: float = 600.0,
                  sleep=time.sleep,
                  transport=None, timeout: float = 30.0):
         if not isinstance(rpc_url, str) or not rpc_url.startswith(
@@ -429,6 +458,17 @@ class SolanaAnchorProvider:
                 or isinstance(confirm_delay_seconds, bool) \
                 or confirm_delay_seconds < 0:
             raise ValueError("confirm_delay_seconds must be >= 0")
+        for _name, _value in (
+                ("lock_timeout_seconds", lock_timeout_seconds),
+                ("lock_stale_seconds", lock_stale_seconds)):
+            if type(_value) not in (int, float) \
+                    or isinstance(_value, bool) or _value < 0:
+                raise ValueError(f"{_name} must be >= 0")
+        self._lock_timeout_seconds = float(lock_timeout_seconds)
+        self._lock_stale_seconds = float(lock_stale_seconds)
+        self._pending_state_path = (
+            Path(pending_state_path)
+            if pending_state_path is not None else None)
         self.rpc_url = rpc_url
         self.allow_mainnet = allow_mainnet
         self.declared_cluster = declared_cluster
@@ -440,8 +480,9 @@ class SolanaAnchorProvider:
         self._identified_cluster: str | None = None
         self._cluster_source: str | None = None
         # seq -> submitted-but-unconfirmed record, so a republish
-        # through this provider reconciles before paying again
-        # (audit A2).
+        # reconciles before paying again (audits A2, 269a036
+        # N2). Persisted to pending_state_path when configured,
+        # so reconciliation survives the process boundary.
         self._pending: dict[int, dict] = {}
         if keypair is not None and not isinstance(keypair, KeyPair):
             raise ValueError("keypair must be a KeyPair")
@@ -742,7 +783,7 @@ class SolanaAnchorProvider:
             status = self._signature_status(signature)
             if status is not None:
                 if status.get("err") is not None:
-                    self._pending.pop(record["seq"], None)
+                    self._clear_pending(record["seq"])
                     raise SolanaAnchorError(
                         f"anchor transaction {signature} failed "
                         f"on {self.cluster}: {status['err']!r}; "
@@ -753,7 +794,7 @@ class SolanaAnchorProvider:
                     record["slot"] = status.get("slot")
                     record["confirmation_status"] = \
                         status["confirmationStatus"]
-                    self._pending.pop(record["seq"], None)
+                    self._clear_pending(record["seq"])
                     return record
             # Not confirmed (yet): expired blockhash validity
             # with no confirmation means it can no longer land
@@ -768,6 +809,210 @@ class SolanaAnchorProvider:
                 self._sleep(self._confirm_delay_seconds)
         record["status"] = "submitted-unconfirmed"
         return record
+
+    # -- pending submission persistence + publish lock (N2/N3)
+    @property
+    def pending_state_path(self):
+        return self._pending_state_path
+
+    def _pending_guard_path(self) -> Path:
+        path = self._pending_state_path
+        parent = path.parent
+        if parent.is_symlink() or not parent.is_dir():
+            raise SolanaAnchorError(
+                "pending anchor state parent must be a real "
+                "directory (symlink/missing refused)")
+        if path.is_symlink():
+            raise SolanaAnchorError(
+                "refusing pending anchor state through a symlink")
+        return path
+
+    def _load_pending(self) -> None:
+        """Merge persisted pending submissions into memory.
+        Corrupted/mismatched state fails closed BEFORE any fee
+        (audit 269a036 N2): a pending file we cannot parse is
+        never treated as "nothing pending"."""
+        if self._pending_state_path is None:
+            return
+        path = self._pending_guard_path()
+        if not path.exists():
+            return
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise SolanaAnchorError(
+                f"pending anchor state unreadable: {exc}") \
+                from None
+        if len(raw) > 1024 * 1024:
+            raise SolanaAnchorError(
+                "pending anchor state exceeds size cap")
+        try:
+            state = strict_json(raw)
+        except (ValueError, RecursionError):
+            raise SolanaAnchorError(
+                "pending anchor state is not strict JSON; "
+                "refusing to publish over unparseable pending "
+                "state") from None
+        if not isinstance(state, dict) or set(state) != {
+                "format", "anchoring_pubkey", "entries"} \
+                or state.get("format") != PENDING_FORMAT \
+                or state.get("anchoring_pubkey") \
+                != self.anchoring_pubkey_b58 \
+                or not isinstance(state.get("entries"), dict):
+            raise SolanaAnchorError(
+                "pending anchor state shape/pubkey mismatch; "
+                "refusing to publish over it")
+        for seq_text, entry in state["entries"].items():
+            ok = isinstance(entry, dict) and set(entry) == {
+                "seq", "checkpoint_hash", "signer_fingerprint",
+                "tx_signature", "last_valid_block_height",
+                "cluster", "genesis_hash", "anchoring_pubkey"}
+            if ok:
+                ok = type(entry["seq"]) is int \
+                    and entry["seq"] >= 1 \
+                    and str(entry["seq"]) == seq_text \
+                    and isinstance(entry["checkpoint_hash"], str) \
+                    and bool(_HASH_RE.match(
+                        entry["checkpoint_hash"])) \
+                    and (entry["signer_fingerprint"] is None
+                         or (isinstance(
+                             entry["signer_fingerprint"], str)
+                             and bool(_HASH_RE.match(
+                                 entry["signer_fingerprint"])))) \
+                    and type(entry["last_valid_block_height"]) \
+                    is int \
+                    and entry["last_valid_block_height"] >= 0 \
+                    and entry["anchoring_pubkey"] \
+                    == self.anchoring_pubkey_b58
+                try:
+                    ok = ok and len(b58decode(
+                        entry["tx_signature"])) == 64
+                    _genesis_hash(entry["genesis_hash"])
+                except Exception:
+                    ok = False
+            if not ok:
+                raise SolanaAnchorError(
+                    "pending anchor state entry malformed; "
+                    "refusing to publish over it")
+            if self._genesis_hash is not None and \
+                    entry["genesis_hash"] != self._genesis_hash:
+                raise SolanaAnchorError(
+                    "pending anchor state is for a different "
+                    "cluster genesis; refusing to publish over "
+                    "it")
+            self._pending[entry["seq"]] = {
+                **entry, "slot": None, "block_time": None,
+                "cluster_source": self._cluster_source,
+                "anchor_format": ANCHOR_FORMAT,
+                "cluster_binding": "genesis-bound",
+                "status": "submitted-unconfirmed",
+                "confirmation_status": None,
+                "already_anchored": False}
+
+    def _save_pending(self) -> None:
+        """Atomically persist pending submissions (0600)."""
+        if self._pending_state_path is None:
+            return
+        path = self._pending_guard_path()
+        entries = {}
+        for seq, record in sorted(self._pending.items()):
+            entries[str(seq)] = {
+                "seq": seq,
+                "checkpoint_hash": record["checkpoint_hash"],
+                "signer_fingerprint":
+                    record["signer_fingerprint"],
+                "tx_signature": record["tx_signature"],
+                "last_valid_block_height":
+                    record["last_valid_block_height"],
+                "cluster": record["cluster"],
+                "genesis_hash": record["genesis_hash"],
+                "anchoring_pubkey":
+                    self.anchoring_pubkey_b58}
+        state = {"format": PENDING_FORMAT,
+                 "anchoring_pubkey": self.anchoring_pubkey_b58,
+                 "entries": entries}
+        data = canonical(state).encode("utf-8")
+        import tempfile
+        fd, tmp = tempfile.mkstemp(
+            dir=str(path.parent), prefix=".anchor-pending-",
+            suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise SolanaAnchorError(
+                f"pending anchor state unwritable: {exc}; "
+                "refusing to send without a persisted pending "
+                "record") from None
+
+    def _clear_pending(self, seq: int) -> None:
+        if self._pending.pop(seq, None) is not None:
+            self._save_pending()
+
+    def _acquire_file_lock(self):
+        """Cross-process publish lock beside the pending state
+        (audit 269a036 N3): O_EXCL lockfile, bounded wait, a
+        lock older than lock_stale_seconds is treated as
+        abandoned by a crashed publisher and stolen. Returns
+        the lock path to release, or None when no pending path
+        is configured (in-process lock still applies)."""
+        if self._pending_state_path is None:
+            return None
+        state_path = self._pending_guard_path()
+        lock_path = state_path.with_name(
+            state_path.name + ".lock")
+        if lock_path.is_symlink():
+            raise SolanaAnchorError(
+                "refusing publish lock through a symlink")
+        deadline = time.monotonic() + self._lock_timeout_seconds
+        while True:
+            try:
+                fd = os.open(lock_path,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                             0o600)
+            except FileExistsError:
+                try:
+                    age = time.time() - lock_path.stat().st_mtime
+                except OSError:
+                    continue
+                if age > self._lock_stale_seconds:
+                    try:
+                        lock_path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if time.monotonic() >= deadline:
+                    raise SolanaAnchorError(
+                        "publish lock held by another process "
+                        f"({lock_path}); refusing to race a "
+                        "concurrent publish for the same "
+                        "anchoring key")
+                self._sleep(0.05)
+                continue
+            except OSError as exc:
+                raise SolanaAnchorError(
+                    f"publish lock unavailable: {exc}") from None
+            with os.fdopen(fd, "w") as fh:
+                fh.write(f"{os.getpid()} {time.time()}\n")
+            return lock_path
+
+    @staticmethod
+    def _release_file_lock(lock_path) -> None:
+        if lock_path is not None:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
 
     # -- AnchorProvider protocol
     def publish(self, checkpoint: dict) -> str:
@@ -789,8 +1034,25 @@ class SolanaAnchorProvider:
         return record["checkpoint_hash"]
 
     def publish_record(self, checkpoint: dict) -> dict:
+        # Serialise check+send per anchoring key (audit
+        # 269a036 N3): in-process lock always, cross-process
+        # lockfile when pending state is configured. Two
+        # conflicting publishes can no longer both pass the
+        # conflict check and both anchor.
+        with _publish_lock(self.anchoring_pubkey_b58):
+            lock_path = self._acquire_file_lock()
+            try:
+                return self._publish_record_locked(checkpoint)
+            finally:
+                self._release_file_lock(lock_path)
+
+    def _publish_record_locked(self, checkpoint: dict) -> dict:
         cluster = self._require_publishable_cluster()
         payload = anchor_payload(checkpoint, self._genesis_hash)
+        # Persisted pending state is authoritative across
+        # processes (N2); corrupted state fails here, before
+        # any fee.
+        self._load_pending()
         existing = self.fetch_record(payload["seq"])
         if existing is not None:
             if existing["checkpoint_hash"] \
@@ -803,10 +1065,7 @@ class SolanaAnchorProvider:
                     f"{existing['checkpoint_hash']} (tx "
                     f"{existing['tx_signature']}); refusing to "
                     "publish a second, different anchor")
-            # Identical anchor already confirmed on-chain --
-            # including a legacy v1 memo (labelled in the
-            # record); never pay for a second one.
-            self._pending.pop(payload["seq"], None)
+            self._clear_pending(payload["seq"])
             return {**existing, "already_anchored": True}
         pending = self._pending.get(payload["seq"])
         if pending is not None:
@@ -819,17 +1078,15 @@ class SolanaAnchorProvider:
                     f"for seq {payload['seq']} (tx "
                     f"{pending['tx_signature']}); refusing to "
                     "publish a different anchor over it")
-            # Reconcile the earlier submission before paying
-            # again (audit A2): still landing or confirmed ->
-            # no second fee; provably expired -> fall through
-            # and resubmit.
             reconciled = self._confirm(dict(pending))
             if reconciled["status"] == "anchored":
+                self._clear_pending(payload["seq"])
                 return {**reconciled, "already_anchored": True}
             if self._block_height() \
                     <= pending["last_valid_block_height"]:
                 return {**reconciled, "already_anchored": False}
-            self._pending.pop(payload["seq"], None)
+            # Provably expired: clear and resubmit exactly once.
+            self._clear_pending(payload["seq"])
         if self.keypair is None:
             raise SolanaAnchorError(
                 "publish requires the anchoring keypair; this "
@@ -846,6 +1103,28 @@ class SolanaAnchorProvider:
         blockhash, last_valid = self._recent_blockhash()
         tx = build_signed_memo_transaction(
             self.keypair, blockhash, memo)
+        expected_sig = b58encode(tx[1:65])
+        record = {"seq": payload["seq"],
+                  "checkpoint_hash": payload["checkpoint_hash"],
+                  "signer_fingerprint":
+                      payload["signer_fingerprint"],
+                  "tx_signature": expected_sig, "slot": None,
+                  "block_time": None, "cluster": cluster,
+                  "cluster_source": self._cluster_source,
+                  "genesis_hash": self._genesis_hash,
+                  "anchor_format": ANCHOR_FORMAT,
+                  "cluster_binding": "genesis-bound",
+                  "status": "submitted-unconfirmed",
+                  "confirmation_status": None,
+                  "last_valid_block_height": last_valid,
+                  "anchoring_pubkey": self.anchoring_pubkey_b58,
+                  "already_anchored": False}
+        # Persist BEFORE sending (N2): even a crash or an
+        # ambiguous send failure leaves a reconcilable pending
+        # record instead of an invitation to pay again. The
+        # tx signature is deterministic from our signed tx.
+        self._pending[payload["seq"]] = dict(record)
+        self._save_pending()
         result = self._rpc("sendTransaction", [
             base64.b64encode(tx).decode("ascii"),
             {"encoding": "base64", "preflightCommitment": "confirmed",
@@ -860,35 +1139,39 @@ class SolanaAnchorProvider:
             raise SolanaAnchorError(
                 "RPC sendTransaction: signature is not 64-byte "
                 "base58") from None
-        # The signature is deterministic from our signed tx;
-        # an RPC returning a different one is not describing
-        # our transaction.
-        expected_sig = b58encode(tx[1:65])
         if result != expected_sig:
             raise SolanaAnchorError(
                 "RPC sendTransaction returned a signature that "
                 "does not match the transaction we signed; "
                 "refusing to report it as our anchor")
-        record = {"seq": payload["seq"],
-                  "checkpoint_hash": payload["checkpoint_hash"],
-                  "signer_fingerprint":
-                      payload["signer_fingerprint"],
-                  "tx_signature": result, "slot": None,
-                  "block_time": None, "cluster": cluster,
-                  "cluster_source": self._cluster_source,
-                  "genesis_hash": self._genesis_hash,
-                  "anchor_format": ANCHOR_FORMAT,
-                  "cluster_binding": "genesis-bound",
-                  "status": "submitted-unconfirmed",
-                  "confirmation_status": None,
-                  "last_valid_block_height": last_valid,
-                  "anchoring_pubkey": self.anchoring_pubkey_b58,
-                  "already_anchored": False}
-        # Remember the submission before confirming, so even a
-        # confirmation-RPC failure leaves a reconcilable pending
-        # record instead of an invitation to pay again.
-        self._pending[payload["seq"]] = dict(record)
-        return self._confirm(record)
+        confirmed = self._confirm(record)
+        if confirmed["status"] == "anchored":
+            self._clear_pending(payload["seq"])
+            # Post-send conflict re-check (N3): if a racer
+            # outside our locks anchored a different hash for
+            # this seq, surface the poisoned seq now instead
+            # of reporting anchored.
+            try:
+                visible = self.fetch_record(payload["seq"])
+            except SolanaAnchorError as exc:
+                raise SolanaAnchorError(
+                    f"anchor for seq {payload['seq']} confirmed "
+                    f"(tx {expected_sig}) but the post-send "
+                    f"conflict re-check failed: {exc}; the seq "
+                    "may be poisoned by a concurrent conflicting "
+                    "anchor") from None
+            if visible is not None and (
+                    visible["checkpoint_hash"]
+                    != payload["checkpoint_hash"] or
+                    visible["signer_fingerprint"]
+                    != payload["signer_fingerprint"]):
+                raise SolanaAnchorError(
+                    f"conflicting anchor for seq "
+                    f"{payload['seq']} appeared during publish "
+                    f"({visible['checkpoint_hash']} tx "
+                    f"{visible['tx_signature']}); seq is "
+                    "poisoned, not reporting anchored")
+        return confirmed
 
     def fetch(self, seq: int) -> str | None:
         """Protocol shape: anchored checkpoint hash or None."""
@@ -1141,14 +1424,23 @@ class SolanaAnchorProvider:
             payloads.append(payload)
         if not payloads:
             return None
-        distinct = {canonical(p) for p in payloads}
-        if len(distinct) > 1:
+        # Intra-tx identity is (seq, hash, fingerprint), like
+        # the cross-tx rule: a v1+v2 pair for the SAME anchor
+        # is the migration shape, idempotent, not a conflict
+        # (audit 269a036 L1); a different hash/fingerprint in
+        # one tx still fails closed (audit A6). Prefer the
+        # genesis-bound v2 payload when both are present.
+        identities = {(p["seq"], p["checkpoint_hash"],
+                       p["signer_fingerprint"]) for p in payloads}
+        if len(identities) > 1:
             raise SolanaAnchorError(
                 f"conflicting anchor memos inside one "
                 f"transaction {signature} from anchoring key "
                 f"{self.anchoring_pubkey_b58}; refusing "
                 "first-wins (audit A6)")
-        payload = payloads[0]
+        payload = next(
+            (p for p in payloads
+             if p["format"] == ANCHOR_FORMAT), payloads[0])
         legacy = payload["format"] == LEGACY_ANCHOR_FORMAT
         return {"seq": payload["seq"],
                 "checkpoint_hash": payload["checkpoint_hash"],
@@ -1165,7 +1457,16 @@ class SolanaAnchorProvider:
                 "status": "anchored",
                 "confirmation_status": "confirmed",
                 "anchoring_pubkey":
-                    self.anchoring_pubkey_b58}
+                    self.anchoring_pubkey_b58,
+                # Verifier-checked evidence (audit 269a036
+                # N1): the signed message + signature + memo,
+                # so verify_bundle can re-verify without
+                # trusting this provider's say-so.
+                "evidence": {
+                    "message_b64": base64.b64encode(
+                        message_bytes).decode("ascii"),
+                    "signature_b58": b58encode(sig_raw),
+                    "memo": canonical(payload)}}
 
     @staticmethod
     def _serialize_message(message, account_keys, instructions,

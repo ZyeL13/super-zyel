@@ -249,21 +249,36 @@ Original data stays off-chain, encrypted, access-controlled.
    mainnet. Publish is conflict-refusing, idempotent, and
    balance-checked before sending, and reports anchored only
    after the transaction is observed confirmed -- before that
-   it is submitted-unconfirmed, and republishing reconciles
-   the pending submission before paying again (A2). Fetch pins
+   it is submitted-unconfirmed. The pending submission is
+   persisted before sending (pending_state_path; CLI defaults
+   it beside the anchoring key file), so a new process
+   reconciles it before paying again, and corrupted pending
+   state fails closed before any fee (269a036 N2). Publish
+   check+send is serialised per anchoring key -- in-process
+   lock plus a cross-process lockfile beside the pending
+   state (stale locks stolen after a bound, documented) --
+   with a post-send conflict re-check, so parallel conflicting
+   publishes cannot both anchor (N3). Fetch pins
    the anchoring pubkey (anyone can memo anything), paginates
    the key's whole visible history with an explicit
    search-incomplete failure at the bound (A3), trusts no
    listing hint (A7), fails closed on conflicting memos inside
-   one transaction (A6), parses memos strictly, ignores
+   one transaction (A6; a v1+v2 pair for the same anchor is
+   the migration shape and idempotent, L1), parses memos
+   strictly, ignores
    wrong-signer/wrong-program/other-cluster memos, and
    re-verifies the anchoring key's transaction signature
    locally so a lying RPC cannot invent an anchor.
-   `verify_bundle` integration (A4): anchored credit requires
-   a verifier-pinned anchoring pubkey AND a provider declaring
-   external publication; an unpinned, local-file, or
-   unidentified provider earns at most PASS-UNANCHORED and is
-   never described as on-chain. With a pin, an
+   `verify_bundle` integration (A4, 269a036 N1): anchored
+   credit requires a verifier-pinned anchoring pubkey AND
+   proof the provider cannot merely assert -- the recognised
+   SolanaAnchorProvider type, or record-carried evidence
+   (signed message + memo) the verifier re-checks against the
+   pin. A self-declared external_publication flag earns
+   nothing; a record without explicit anchored status or
+   cluster binding is never credited by default. An unpinned,
+   local-file, or unidentified provider earns at most
+   PASS-UNANCHORED and is never described as on-chain. With a pin, an
    expected-but-absent, mismatching, or unconfirmed anchor is
    FAIL, never plain PASS; a matching confirmed anchor from
    the pinned pubkey is a trust anchor for a signed checkpoint.

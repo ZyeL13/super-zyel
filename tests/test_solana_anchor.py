@@ -13,6 +13,7 @@ import os
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -85,7 +86,7 @@ class FakeChain:
         self.sent = 0
         self.genesis_hash = DEVNET_GENESIS_HASH
         self.block_height = 1000
-        self.last_valid_block_height = 9999
+        self.last_valid_block_height = 1150
         # confirmed | never | processed (never confirms, height
         # stays valid) -- audit A2 confirmation paths.
         self.confirm_mode = "confirmed"
@@ -302,6 +303,12 @@ def anchor_key(chain):
 
 def provider(chain, keypair=None, **kw):
     kw.setdefault("sleep", lambda _s: None)
+    # M2: publish without a derivable pending path is refused
+    # by default; the suite's in-memory keys opt in explicitly
+    # except in the M2 tests that construct providers raw.
+    if "pending_state_path" not in kw \
+            and "pending_state_dir" not in kw:
+        kw.setdefault("accept_no_reconciliation", True)
     return SolanaAnchorProvider(keypair, transport=chain, **kw)
 
 
@@ -948,8 +955,9 @@ def test_malformed_rpc_uniform_error_type(chain, anchor_key,
         with pytest.raises(SolanaAnchorError):
             prov.fetch_record(1)
     # Publish-path status malformation also uniform.
-    prov = SolanaAnchorProvider(anchor_key, transport=cases[-1],
-                                sleep=lambda _s: None)
+    prov = SolanaAnchorProvider(
+        anchor_key, transport=cases[-1], sleep=lambda _s: None,
+        accept_no_reconciliation=True)
     chain.fund(prov.anchoring_pubkey_b58)
     with pytest.raises(SolanaAnchorError):
         prov.publish_record(cp)
@@ -1031,11 +1039,11 @@ def test_duck_declaring_external_without_evidence_no_credit(
     assert "no anchored credit" in details
 
 
-def test_duck_with_verifiable_evidence_credited(
+def test_duck_with_verifiable_evidence_signed_memo_only(
         chain, anchor_key, checkpoint):
-    # N1 evidence path: a record carrying the signed message +
-    # memo, re-verified by verify_bundle against the pin,
-    # earns credit even from an unrecognised provider type.
+    # M1: evidence proves a signature, not inclusion. Even
+    # genuine fetch evidence via an unrecognised provider
+    # earns PASS-SIGNED-MEMO only, never anchored PASS.
     cp, stores, signer = checkpoint
     prov = provider(chain, anchor_key)
     prov.publish_record(cp)
@@ -1055,8 +1063,14 @@ def test_duck_with_verifiable_evidence_credited(
         build_bundle(cp, stores), require_signed=True,
         anchor_provider=Duck(),
         expected_anchoring_pubkey=prov.anchoring_pubkey_b58)
-    assert result["status"] == "PASS", result["checks"]
-    assert result["anchored"] is True
+    assert result["status"] == "PASS-SIGNED-MEMO", result["checks"]
+    assert result["anchored"] is False
+    assert result["signed_memo"] is True
+    from evidence_runtime.checkpoint import verify_exit_code
+    assert verify_exit_code(result) == 3
+    details = " ".join(c["detail"] for c in result["checks"])
+    assert "NOT on-chain inclusion" in details
+    assert "on-chain anchor matches" not in details
     # Tampered evidence: signature swapped -> no credit.
     forged = dict(real)
     forged["evidence"] = {
@@ -1233,6 +1247,305 @@ def test_intra_tx_v1_v2_same_anchor_idempotent(
     assert fetched["checkpoint_hash"] == cp["hash"]
     assert fetched["cluster_binding"] == "genesis-bound"
     assert fetched["anchor_format"] != LEGACY_ANCHOR_FORMAT
+
+
+# ------------------------------------------- audit a3d4844 M1/M2/M3
+def _duck_record_provider(pubkey, record):
+    class Duck:
+        anchor_kind = "solana-onchain"
+        external_publication = True
+        anchoring_pubkey_b58 = pubkey
+
+        def fetch_record(self, seq):
+            return dict(record)
+    return Duck()
+
+
+def _signed_memo_record(cp, signer, anchor_key, genesis):
+    memo = anchor_memo(cp, genesis)
+    tx = build_signed_memo_transaction(anchor_key, BLOCKHASH, memo)
+    return {
+        "seq": cp["seq"], "checkpoint_hash": cp["hash"],
+        "signer_fingerprint": signer.fingerprint,
+        "anchoring_pubkey": b58encode(anchor_key.public_key),
+        # Asserted fields: must be ignored for credit (M1).
+        "status": "anchored", "cluster": "devnet",
+        "cluster_binding": "genesis-bound",
+        "genesis_hash": DEVNET_GENESIS_HASH,
+        "tx_signature": b58encode(tx[1:65]), "slot": 999,
+        "evidence": {
+            "message_b64": base64.b64encode(tx[65:]).decode(),
+            "signature_b58": b58encode(tx[1:65]),
+            "memo": memo}}
+
+
+def test_m1_never_submitted_signed_memo_not_anchored(
+        chain, anchor_key, checkpoint):
+    # M1 trigger: locally signed, never submitted, mainnet-
+    # genesis memo claiming devnet anchored slot 999.
+    cp, stores, signer = checkpoint
+    pubkey = b58encode(anchor_key.public_key)
+    bundle = build_bundle(cp, stores)
+    for genesis, kwargs in (
+            (MAINNET_GENESIS_HASH,
+             {"expected_anchor_cluster": "devnet"}),
+            (MAINNET_GENESIS_HASH,
+             {"expected_anchor_genesis_hash":
+              DEVNET_GENESIS_HASH}),
+            (DEVNET_GENESIS_HASH, {})):
+        record = _signed_memo_record(
+            cp, signer, anchor_key, genesis)
+        result = verify_bundle(
+            bundle, require_signed=True,
+            anchor_provider=_duck_record_provider(pubkey, record),
+            expected_anchoring_pubkey=pubkey, **kwargs)
+        assert result["anchored"] is False, result["checks"]
+        assert result["status"] != "PASS"
+        details = " ".join(c["detail"] for c in result["checks"])
+        assert "on-chain anchor matches" not in details
+        if kwargs:
+            # Wrong-genesis memo: not even signed-memo credit
+            # for the claimed cluster.
+            assert result["status"] == "PASS-UNANCHORED"
+            assert result["signed_memo"] is False
+        else:
+            assert result["status"] == "PASS-SIGNED-MEMO"
+            assert result["signed_memo"] is True
+    # Matching expected genesis still only signed-memo.
+    record = _signed_memo_record(
+        cp, signer, anchor_key, DEVNET_GENESIS_HASH)
+    result = verify_bundle(
+        bundle, require_signed=True,
+        anchor_provider=_duck_record_provider(pubkey, record),
+        expected_anchoring_pubkey=pubkey,
+        expected_anchor_genesis_hash=DEVNET_GENESIS_HASH)
+    assert result["status"] == "PASS-SIGNED-MEMO"
+    assert result["anchored"] is False
+
+
+def test_m1_recognised_provider_wrong_expected_cluster_fails(
+        chain, anchor_key, checkpoint):
+    cp, stores, _ = checkpoint
+    prov = provider(chain, anchor_key)
+    prov.publish_record(cp)
+    bundle = build_bundle(cp, stores)
+    for kwargs in (
+            {"expected_anchor_cluster": "testnet"},
+            {"expected_anchor_genesis_hash":
+             MAINNET_GENESIS_HASH},
+            {"expected_anchor_cluster": "devnet",
+             "expected_anchor_genesis_hash":
+             MAINNET_GENESIS_HASH},
+            {"expected_anchor_genesis_hash": "bogus!!"}):
+        result = verify_bundle(
+            bundle, require_signed=True, anchor_provider=prov,
+            expected_anchoring_pubkey=prov.anchoring_pubkey_b58,
+            **kwargs)
+        assert result["status"] == "FAIL", (kwargs,
+                                            result["checks"])
+        assert result["anchored"] is False
+    result = verify_bundle(
+        bundle, require_signed=True, anchor_provider=prov,
+        expected_anchoring_pubkey=prov.anchoring_pubkey_b58,
+        expected_anchor_cluster="devnet",
+        expected_anchor_genesis_hash=DEVNET_GENESIS_HASH)
+    assert result["status"] == "PASS", result["checks"]
+
+
+def test_m2_publish_without_pending_path_refused_by_default(
+        chain, anchor_key, checkpoint):
+    cp, _, _ = checkpoint
+    raw = SolanaAnchorProvider(
+        anchor_key, transport=chain, sleep=lambda _s: None)
+    assert raw.pending_state_path is None
+    with pytest.raises(SolanaAnchorError,
+                       match="accept_no_reconciliation"):
+        raw.publish_record(cp)
+    assert chain.sent == 0
+    # Explicit opt-in works and is labelled in the record.
+    opted = SolanaAnchorProvider(
+        anchor_key, transport=chain, sleep=lambda _s: None,
+        accept_no_reconciliation=True)
+    record = opted.publish_record(cp)
+    assert record["status"] == "anchored"
+    assert record["reconciliation"] == \
+        "none-accepted-no-reconciliation"
+
+
+def test_m2_pending_path_derived_from_key_file_and_state_dir(
+        chain, anchor_key, checkpoint, tmp_path):
+    cp, _, signer = checkpoint
+    key_path = tmp_path / "anchor-key.txt"
+    anchor_key.save_private(key_path)
+    loaded = KeyPair.load_private(key_path)
+    chain.fund(b58encode(loaded.public_key))
+    by_key = SolanaAnchorProvider(
+        loaded, transport=chain, sleep=lambda _s: None)
+    assert by_key.pending_derivation == "key-file"
+    assert by_key.pending_state_path == Path(
+        f"{key_path}.anchor-pending.json")
+    assert by_key.publish_record(cp)["reconciliation"] == \
+        "persisted"
+    # State dir: deterministic per-pubkey file, created 0700,
+    # same path for a second provider (shared reconciliation).
+    state_dir = tmp_path / "state"
+    chain2 = FakeChain()
+    chain2.fund(b58encode(anchor_key.public_key))
+    first = SolanaAnchorProvider(
+        anchor_key, transport=chain2, sleep=lambda _s: None,
+        pending_state_dir=state_dir, confirm_attempts=2)
+    second = SolanaAnchorProvider(
+        anchor_key, transport=chain2, sleep=lambda _s: None,
+        pending_state_dir=state_dir, confirm_attempts=2)
+    assert first.pending_derivation == "state-dir"
+    assert first.pending_state_path == \
+        second.pending_state_path
+    assert first.pending_state_path.name == (
+        "anchor-pending-"
+        f"{first.anchoring_pubkey_b58}.json")
+    chain2.confirm_mode = "never"
+    assert first.publish_record(cp)["status"] == \
+        "submitted-unconfirmed"
+    sent = chain2.sent
+    assert second.publish_record(cp)["status"] == \
+        "submitted-unconfirmed"
+    assert chain2.sent == sent  # reconciled, no double fee
+
+
+def test_m2_pending_identity_mismatch_detected(
+        chain, anchor_key, checkpoint, tmp_path):
+    # Pending file for another pubkey/genesis at the derived
+    # path is refused, not silently adopted.
+    cp, _, _ = checkpoint
+    pending = tmp_path / "anchor-pending.json"
+    other = KeyPair.generate()
+    pending.write_text(canonical({
+        "format": "super-zyel/anchor-pending v2",
+        "anchoring_pubkey": b58encode(other.public_key),
+        "entries": {}}))
+    prov = provider(chain, anchor_key,
+                    pending_state_path=pending)
+    with pytest.raises(SolanaAnchorError, match="pending"):
+        prov.publish_record(cp)
+    assert chain.sent == 0
+
+
+def test_m3_lock_release_only_own_token_and_steal_race(
+        chain, anchor_key, checkpoint, tmp_path):
+    cp, _, _ = checkpoint
+    pending = tmp_path / "anchor-pending.json"
+    prov = provider(chain, anchor_key,
+                    pending_state_path=pending,
+                    lock_stale_seconds=60)
+    handle = prov._acquire_file_lock()
+    lock = pending.with_name(pending.name + ".lock")
+    assert lock.exists()
+    # Holder ages past stale while alive; a second provider
+    # steals via rename-and-check.
+    old = time.time() - 3600
+    os.utime(lock, (old, old))
+    thief = provider(chain, anchor_key,
+                     pending_state_path=pending,
+                     lock_stale_seconds=60)
+    stolen = thief._acquire_file_lock()
+    assert stolen["token"] != handle["token"]
+    # Original holder releasing must NOT delete thief's lock.
+    prov._release_file_lock(handle)
+    assert lock.exists()
+    token, _ = thief._read_lock(lock)
+    assert token == stolen["token"]
+    # Original holder re-validating before send aborts.
+    with pytest.raises(SolanaAnchorError,
+                       match="ownership lost"):
+        prov._validate_lock_ownership(handle)
+    thief._release_file_lock(stolen)
+    assert not lock.exists()
+
+
+def test_m3_heartbeat_keeps_live_lock_from_stale(
+        chain, anchor_key, checkpoint, tmp_path):
+    pending = tmp_path / "anchor-pending.json"
+    prov = provider(chain, anchor_key,
+                    pending_state_path=pending,
+                    lock_stale_seconds=0.3,
+                    lock_timeout_seconds=0.2)
+    handle = prov._acquire_file_lock()
+    try:
+        time.sleep(0.5)  # past stale bound, heartbeat active
+        rival = provider(chain, anchor_key,
+                         pending_state_path=pending,
+                         lock_stale_seconds=0.3,
+                         lock_timeout_seconds=0.2)
+        with pytest.raises(SolanaAnchorError,
+                           match="publish lock"):
+            rival._acquire_file_lock()
+        prov._validate_lock_ownership(handle)  # still ours
+    finally:
+        prov._release_file_lock(handle)
+
+
+def test_m3_publish_aborts_before_fee_when_lock_lost(
+        chain, anchor_key, checkpoint, tmp_path):
+    # Barrier-style: lock stolen mid-publish (after conflict
+    # check, before send) -> abort, no fee, own pending entry
+    # cleaned so a later publish is not parked.
+    cp, _, _ = checkpoint
+    pending = tmp_path / "anchor-pending.json"
+    prov = provider(chain, anchor_key,
+                    pending_state_path=pending,
+                    lock_stale_seconds=60)
+    real_validate = prov._validate_lock_ownership
+
+    def steal_then_validate(handle):
+        lock = pending.with_name(pending.name + ".lock")
+        lock.write_text(canonical({
+            "format": "super-zyel/anchor-publish-lock v1",
+            "token": "someone-else", "pid": 99999,
+            "anchoring_pubkey": prov.anchoring_pubkey_b58,
+            "acquired_at": time.time()}))
+        return real_validate(handle)
+
+    prov._validate_lock_ownership = steal_then_validate
+    with pytest.raises(SolanaAnchorError,
+                       match="ownership lost"):
+        prov.publish_record(cp)
+    assert chain.sent == 0
+    state = json.loads(pending.read_text())
+    assert state["entries"] == {}
+
+
+def test_pending_tampered_bounds_fail_before_fee(
+        chain, anchor_key, checkpoint, tmp_path):
+    cp, _, signer = checkpoint
+    pending = tmp_path / "anchor-pending.json"
+    base = {
+        "seq": 1, "checkpoint_hash": cp["hash"],
+        "signer_fingerprint": signer.fingerprint,
+        "tx_signature": b58encode(b"\x01" * 64),
+        "last_valid_block_height": 10 ** 12,
+        "submitted_at": time.time(),
+        "cluster": "devnet",
+        "genesis_hash": DEVNET_GENESIS_HASH,
+        "anchoring_pubkey": b58encode(anchor_key.public_key)}
+    for mutate in (
+            {"last_valid_block_height": 10 ** 12},
+            {"submitted_at": time.time() + 10 ** 7},
+            {"submitted_at": time.time() - 10 ** 7},
+            {"cluster": "mainnet-beta"},
+            {"tx_signature": "1" + b58encode(b"\x01" * 64)}):
+        entry = {**base, "last_valid_block_height": 1150,
+                 **mutate}
+        pending.write_text(canonical({
+            "format": "super-zyel/anchor-pending v2",
+            "anchoring_pubkey":
+                b58encode(anchor_key.public_key),
+            "entries": {"1": entry}}))
+        prov = provider(chain, anchor_key,
+                        pending_state_path=pending)
+        with pytest.raises(SolanaAnchorError, match="pending"):
+            prov.publish_record(cp)
+        assert chain.sent == 0, mutate
+
 
 
 @pytest.mark.skipif(

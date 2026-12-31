@@ -9,7 +9,7 @@
     python3 -m evidence_runtime identity-demo # cryptographic identity loop
     python3 -m evidence_runtime checkpoint-demo # verifiable ledger loop
     python3 -m evidence_runtime anchor-demo [--key KEYFILE] [--rpc URL] [--airdrop] # Solana devnet anchor loop (network)
-    python3 -m evidence_runtime verify-bundle <bundle.json> [--fingerprint FP] [--require-signed] [--previous CP.json] [--anchor-pubkey B58] [--rpc URL]
+    python3 -m evidence_runtime verify-bundle <bundle.json> [--fingerprint FP] [--require-signed] [--previous CP.json] [--anchor-pubkey B58] [--anchor-genesis B58] [--anchor-cluster NAME] [--rpc URL]
     python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json [--registry identities.jsonl]
 
 Flow: agent claims done -> evidence attached -> witness/policy checks
@@ -37,7 +37,8 @@ from .identity import (CTX_APPROVAL, IdentityRegistry, KeyPair,
 from .ledger import ReceiptLedger
 from .memory import SemanticMemory
 from .planning import Planner
-from .solana_anchor import (DEVNET_RPC, MIN_ANCHOR_BALANCE_LAMPORTS,
+from .solana_anchor import (DEVNET_GENESIS_HASH, DEVNET_RPC,
+                            MIN_ANCHOR_BALANCE_LAMPORTS,
                             SolanaAnchorError, SolanaAnchorProvider)
 from .schema import (GENESIS, Action, Claim, Dispute, EvidenceRef,
                      Outcome, canonical, sha256_hex)
@@ -784,16 +785,19 @@ def run_anchor_demo(out=print, *, key_path: str | None = None,
         scratch_key = keypair is None
         if scratch_key:
             keypair = KeyPair.generate()
-        # Pending submissions persist next to the anchoring
-        # key file so a re-run reconciles instead of paying a
-        # second fee (audit 269a036 N2); scratch keys get a
-        # scratch pending file beside the CWD-free temp name.
-        pending_path = (
-            f"{key_path}.anchor-pending.json"
-            if key_path is not None else None)
+        # Pending submissions persist by default (M2): beside
+        # the anchoring key file when the keypair came from
+        # one (derived by the provider), else in a
+        # deterministic per-pubkey state dir under the system
+        # temp dir for scratch keys. A re-run reconciles
+        # instead of paying a second fee.
+        pending_dir = None
+        if key_path is None:
+            pending_dir = Path(tempfile.gettempdir()) / \
+                "super-zyel-anchor-pending"
         provider = SolanaAnchorProvider(
             keypair, rpc_url=rpc_url, transport=transport,
-            pending_state_path=pending_path)
+            pending_state_dir=pending_dir)
         cp, stores, signer = _anchor_demo_checkpoint()
         # Cluster identity from the endpoint's genesis hash,
         # never from the URL (audit A1).
@@ -856,7 +860,8 @@ def run_anchor_demo(out=print, *, key_path: str | None = None,
         result = verify_bundle(
             bundle, require_signed=True,
             anchor_provider=provider,
-            expected_anchoring_pubkey=provider.anchoring_pubkey_b58)
+            expected_anchoring_pubkey=provider.anchoring_pubkey_b58,
+            expected_anchor_genesis_hash=provider.genesis_hash)
         out(f"[4] bundle verify against on-chain anchor: "
             f"{result['status']}")
         if result["status"] != "PASS":
@@ -885,7 +890,8 @@ def run_anchor_demo(out=print, *, key_path: str | None = None,
         result = verify_bundle(
             build_bundle(other_cp, other_stores),
             require_signed=True, anchor_provider=provider,
-            expected_anchoring_pubkey=provider.anchoring_pubkey_b58)
+            expected_anchoring_pubkey=provider.anchoring_pubkey_b58,
+            expected_anchor_genesis_hash=provider.genesis_hash)
         out(f"[5] different checkpoint, same seq, vs anchor: "
             f"{result['status']} (replacement caught)")
         return 0 if result["status"] == "FAIL" else 1
@@ -899,16 +905,23 @@ def run_verify_bundle(path: str, out=print, *,
                       require_signed: bool = False,
                       previous_path: str | None = None,
                       anchor_pubkey: str | None = None,
+                      anchor_genesis: str | None = None,
+                      anchor_cluster: str | None = None,
                       rpc_url: str = DEVNET_RPC) -> int:
     """Verify a proof bundle. Exit 0 only on anchored PASS;
     3 on PASS-UNANCHORED (internally consistent but the verifier
     has no independent reason to trust the signer/history: pin
     --fingerprint and/or supply a trusted --previous checkpoint);
-    1 on FAIL. An unanchored bundle never exits 0. With
-    --anchor-pubkey, the checkpoint hash must also match the
-    on-chain anchor published by that anchoring key (devnet RPC
-    by default, --rpc to override; mainnet refused): missing or
-    mismatching anchor is FAIL exit 1."""
+    1 on FAIL; 3 also on PASS-SIGNED-MEMO (signed memo proven,
+    on-chain inclusion not). An unanchored bundle never exits
+    0. With --anchor-pubkey, the checkpoint hash must also
+    match the on-chain anchor published by that anchoring key
+    (devnet RPC by default, --rpc to override; mainnet
+    refused), and the anchor's cluster must match the
+    verifier expectation: --anchor-genesis/--anchor-cluster,
+    defaulting to devnet genesis when neither is given.
+    Missing, mismatching, or wrong-cluster anchor is FAIL
+    exit 1."""
     try:
         bundle = load_bundle(path)
         previous = None
@@ -923,14 +936,25 @@ def run_verify_bundle(path: str, out=print, *,
     except (OSError, ValueError, RecursionError) as exc:
         out(f"verify-bundle {path}: FAIL (unreadable: {exc})")
         return 1
+    if anchor_pubkey is not None and anchor_genesis is None \
+            and anchor_cluster is None:
+        # Shipped CLI expectation is devnet unless the
+        # verifier explicitly expects another cluster/genesis
+        # (M1: record-asserted cluster is never trusted).
+        anchor_genesis = DEVNET_GENESIS_HASH
     result = verify_bundle(
         bundle, expected_fingerprint=fingerprint,
         require_signed=require_signed, previous_checkpoint=previous,
         anchor_provider=anchor_provider,
-        expected_anchoring_pubkey=anchor_pubkey)
+        expected_anchoring_pubkey=anchor_pubkey,
+        expected_anchor_genesis_hash=anchor_genesis,
+        expected_anchor_cluster=anchor_cluster)
     label = result["status"]
     if not result["signed"]:
         label += " (UNSIGNED, weaker)"
+    elif result["status"] == "PASS-SIGNED-MEMO":
+        label += (" (signed memo only: on-chain inclusion NOT "
+                  "proven)")
     elif not result["anchored"]:
         label += " (signer unanchored: claimed identity unverified)"
     out(f"verify-bundle: {label}")
@@ -1042,15 +1066,20 @@ def main(argv: list[str] | None = None) -> int:
         flags, ok = _parse_flags(
             argv[2:],
             {"--fingerprint", "--previous", "--anchor-pubkey",
-             "--rpc"},
+             "--anchor-genesis", "--anchor-cluster", "--rpc"},
             {"--require-signed"})
-        if ok and ("--rpc" not in flags
-                   or "--anchor-pubkey" in flags):
+        if ok and all(
+                flag not in flags
+                or "--anchor-pubkey" in flags
+                for flag in ("--rpc", "--anchor-genesis",
+                             "--anchor-cluster")):
             return run_verify_bundle(
                 argv[1], fingerprint=flags.get("--fingerprint"),
                 require_signed=bool(flags.get("--require-signed")),
                 previous_path=flags.get("--previous"),
                 anchor_pubkey=flags.get("--anchor-pubkey"),
+                anchor_genesis=flags.get("--anchor-genesis"),
+                anchor_cluster=flags.get("--anchor-cluster"),
                 rpc_url=flags.get("--rpc") or DEVNET_RPC)
     if argv[0] == "verify-cycle" and len(argv) >= 2:
         flags, ok = _parse_flags(
@@ -1073,7 +1102,8 @@ def main(argv: list[str] | None = None) -> int:
           "[--genesis-fingerprint FP] [--anchor LEN:HEAD]|"
           "verify-bundle <path> [--fingerprint FP] "
           "[--require-signed] [--previous checkpoint.json] "
-          "[--anchor-pubkey B58] [--rpc URL]]",
+          "[--anchor-pubkey B58] [--anchor-genesis B58] "
+          "[--anchor-cluster NAME] [--rpc URL]]",
           file=sys.stderr)
     return 2
 

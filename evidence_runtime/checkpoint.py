@@ -44,6 +44,14 @@ Trust anchor / status semantics (verify_bundle):
                      checkpoint is not excluded). ``signer_id`` in
                      this state is a claimed, unverified string.
                      This is NOT success: see verify_exit_code().
+  PASS-SIGNED-MEMO -- internal checks pass and an unrecognised
+                     provider returned verifier-checked evidence
+                     that the pinned anchoring key signed the exact
+                     anchor memo. That proves a signature, NOT
+                     on-chain inclusion, confirmation, slot, or
+                     cluster (audit a3d4844 M1): a signed-but-never-
+                     submitted transaction earns exactly this and
+                     no more. ``anchored`` is False; exit 3.
   FAIL            -- any check fails. Malformed/adversarial bundles
                      fail closed; verify_bundle does not raise on
                      bundle content.
@@ -979,15 +987,30 @@ def _warn(name, detail):
     return {"name": name, "status": "warn", "detail": detail}
 
 
-# ------------------------------------------------- anchor evidence (N1)
-# Anchored credit must rest on something the provider cannot
-# merely assert (audit 269a036 N1): either the provider is the
-# recognised SolanaAnchorProvider type (whose fetch re-verifies
-# the anchoring key's signature locally), or the record carries
-# evidence -- the signed transaction message + signature + memo
-# -- that THIS verifier re-checks against the pinned pubkey.
+# ------------------------------------------------- anchor evidence (N1/M1)
+# Anchored (on-chain) credit requires inclusion, which only the
+# recognised SolanaAnchorProvider fetch can establish here: it
+# identifies the cluster from the endpoint genesis hash, finds
+# the transaction in the pinned key's history, and re-verifies
+# the anchoring key's signature locally. Record-carried evidence
+# (signed message + signature + memo) re-checked by THIS
+# verifier proves only that the anchoring key once signed the
+# memo -- not that the transaction landed, confirmed, or belongs
+# to the claimed cluster (audit a3d4844 M1) -- so evidence alone
+# earns PASS-SIGNED-MEMO, never anchored credit.
 # ``external_publication = True`` on an arbitrary object is an
 # assertion, not publication, and earns no credit by itself.
+# Known cluster genesis hashes, mirrored from solana_anchor
+# (importing it here would be circular); the verifier's own
+# expectation is checked against these, never against
+# record-asserted cluster/genesis fields.
+_ANCHOR_GENESIS_CLUSTERS = {
+    "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG": "devnet",
+    "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY": "testnet",
+    "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d": "mainnet-beta",
+}
+_ANCHOR_CLUSTER_GENESIS = {
+    v: k for k, v in _ANCHOR_GENESIS_CLUSTERS.items()}
 _B58_ALPHABET = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
                  "abcdefghijkmnopqrstuvwxyz")
 _B58_INDEX = {c: i for i, c in enumerate(_B58_ALPHABET)}
@@ -1014,17 +1037,21 @@ def _recognised_solana_provider(provider) -> bool:
         and cls.__qualname__ == "SolanaAnchorProvider"
 
 
-def _anchor_evidence_ok(record, cp, signer_fp,
-                        expected_anchoring_pubkey) -> bool:
-    """Re-verify record-carried anchor evidence: the anchoring
-    key's Ed25519 signature over the transaction message, the
-    memo inside that message, and the memo's binding to this
-    checkpoint (seq/hash/signer, genesis for v2). Anything
-    missing or mismatched is not evidence."""
+def _anchor_evidence_payload(record, cp, signer_fp,
+                             expected_anchoring_pubkey):
+    """Re-verify record-carried anchor evidence and return the
+    memo payload it proves, or None: the anchoring key's
+    Ed25519 signature over the transaction message, the memo
+    inside that message, and the memo's binding to this
+    checkpoint (seq/hash/signer, genesis for v2). This proves
+    a signature over the memo only -- never inclusion,
+    confirmation, slot, or cluster (audit a3d4844 M1); the
+    record's asserted status/slot/cluster/genesis fields are
+    not consulted here at all."""
     try:
         evidence = record.get("evidence")
         if not isinstance(evidence, dict):
-            return False
+            return None
         message = base64.b64decode(
             evidence["message_b64"], validate=True)
         signature = _b58decode(evidence["signature_b58"])
@@ -1033,40 +1060,47 @@ def _anchor_evidence_ok(record, cp, signer_fp,
         if len(pubkey) != 32 or len(signature) != 64 \
                 or not message or len(message) > 1232 \
                 or not isinstance(memo, str):
-            return False
+            return None
         if pubkey not in message:
-            return False
+            return None
         if not ed25519_verify(pubkey, message, signature):
-            return False
+            return None
         if record.get("tx_signature") != evidence["signature_b58"]:
-            return False
+            return None
         payload = strict_json(memo.encode("utf-8"))
         if not isinstance(payload, dict) \
                 or canonical(payload) != memo \
                 or memo.encode("utf-8") not in message:
-            return False
+            return None
         if payload.get("seq") != cp["seq"] \
                 or payload.get("checkpoint_hash") != cp["hash"] \
                 or payload.get("signer_fingerprint") != signer_fp:
-            return False
-        binding = record.get("cluster_binding")
+            return None
         if payload.get("format") == "super-zyel/anchor v2":
-            return binding == "genesis-bound" \
-                and payload.get("genesis_hash") \
-                == record.get("genesis_hash") \
-                and isinstance(record.get("genesis_hash"), str)
+            genesis = payload.get("genesis_hash")
+            if not isinstance(genesis, str):
+                return None
+            try:
+                raw = _b58decode(genesis)
+            except ValueError:
+                return None
+            if len(raw) != 32:
+                return None
+            return payload
         if payload.get("format") == "super-zyel/anchor v1":
-            return binding == "legacy-unbound" \
-                and "genesis_hash" not in payload
-        return False
+            return payload if "genesis_hash" not in payload \
+                else None
+        return None
     except Exception:
-        return False
+        return None
 
 
 def verify_exit_code(result: dict) -> int:
-    """CLI exit mapping: PASS=0, FAIL=1, PASS-UNANCHORED=3 (distinct
-    from usage errors; unanchored is never success)."""
-    return {"PASS": 0, "FAIL": 1, "PASS-UNANCHORED": 3}.get(
+    """CLI exit mapping: PASS=0, FAIL=1, PASS-UNANCHORED=3,
+    PASS-SIGNED-MEMO=3 (distinct from usage errors; neither
+    unanchored nor signed-memo is success)."""
+    return {"PASS": 0, "FAIL": 1, "PASS-UNANCHORED": 3,
+            "PASS-SIGNED-MEMO": 3}.get(
         result.get("status"), 1)
 
 
@@ -1075,8 +1109,11 @@ def verify_bundle(bundle, *, expected_fingerprint: str | None = None,
                   require_signed: bool = False,
                   anchor_provider=None,
                   expected_anchoring_pubkey: str | None = None,
+                  expected_anchor_genesis_hash: str | None = None,
+                  expected_anchor_cluster: str | None = None,
                   ) -> dict:
     """Independent verification. Returns {status, signed, anchored,
+    signed_memo,
     signer_id, signer_fingerprint, checks} where status is PASS,
     PASS-UNANCHORED, or FAIL (see module docstring for the exact
     anchoring rules). ``previous_checkpoint`` must be a copy the
@@ -1086,32 +1123,44 @@ def verify_bundle(bundle, *, expected_fingerprint: str | None = None,
     Phase 4: ``anchor_provider`` plus a verifier-pinned
     ``expected_anchoring_pubkey`` (base58) makes the verifier
     check the checkpoint hash against the externally published
-    anchor for its seq. Anchored credit requires the pin AND proof
-    the provider cannot merely assert (audits A4, 269a036 N1):
-    the recognised SolanaAnchorProvider type, or record-carried
-    evidence (signed message + memo) this verifier re-checks
-    against the pinned pubkey. A self-declared
+    anchor for its seq. Anchored (on-chain) credit requires
+    inclusion established by the recognised
+    SolanaAnchorProvider fetch, plus -- when the verifier
+    supplies ``expected_anchor_genesis_hash`` and/or
+    ``expected_anchor_cluster`` -- a match against that
+    expectation; record-asserted cluster/genesis/status/slot
+    fields are never trusted (audit a3d4844 M1). Record-carried
+    evidence (signed message + memo) from an unrecognised
+    provider proves only that the pinned key signed the memo:
+    PASS-SIGNED-MEMO, anchored=False, exit 3, explicitly not
+    on-chain; evidence bound to a genesis other than the
+    verifier's expected genesis/cluster earns not even that
+    for the claimed cluster. A self-declared
     ``external_publication`` flag, an unpinned provider, a local
-    file, or an unidentified duck-typed object earns at most
-    PASS-UNANCHORED with the
-    reason labelled, and is never described as on-chain. When
-    a pin is supplied the anchor is expected: missing,
-    mismatching, unconfirmed, or provider-error anchors are
-    FAIL -- never a plain PASS, never silently downgraded. A
-    matching confirmed anchor from the pinned pubkey is itself
-    a trust anchor for a signed checkpoint: the hash provably
-    existed by the anchor's slot and cannot be wholesale-
-    replaced for that seq without detection. It still proves
-    existence, not record truth."""
+    file, or an unidentified duck-typed object without
+    evidence earns at most PASS-UNANCHORED, labelled, and is
+    never described as on-chain. When a pin is supplied with a
+    recognised provider the anchor is expected: missing,
+    mismatching, wrong-cluster, unconfirmed, or provider-error
+    anchors are FAIL -- never a plain PASS, never silently
+    downgraded. A matching confirmed anchor from the pinned
+    pubkey is itself a trust anchor for a signed checkpoint:
+    the hash provably existed by the anchor's slot and cannot
+    be wholesale-replaced for that seq without detection. It
+    still proves existence, not record truth."""
     try:
         return _verify_bundle(
             bundle, expected_fingerprint=expected_fingerprint,
             previous_checkpoint=previous_checkpoint,
             require_signed=require_signed,
             anchor_provider=anchor_provider,
-            expected_anchoring_pubkey=expected_anchoring_pubkey)
+            expected_anchoring_pubkey=expected_anchoring_pubkey,
+            expected_anchor_genesis_hash=
+            expected_anchor_genesis_hash,
+            expected_anchor_cluster=expected_anchor_cluster)
     except Exception as exc:  # fail closed on adversarial input
         return {"status": "FAIL", "signed": False, "anchored": False,
+                "signed_memo": False,
                 "signer_id": None, "signer_fingerprint": None,
                 "checks": [_check(
                     "bundle:malformed", False,
@@ -1122,6 +1171,7 @@ def verify_bundle(bundle, *, expected_fingerprint: str | None = None,
 def _fail_result(checks, signed=False, signer_id=None,
                  signer_fingerprint=None):
     return {"status": "FAIL", "signed": signed, "anchored": False,
+            "signed_memo": False,
             "signer_id": signer_id,
             "signer_fingerprint": signer_fingerprint,
             "checks": checks}
@@ -1130,7 +1180,9 @@ def _fail_result(checks, signed=False, signer_id=None,
 def _verify_bundle(bundle, *, expected_fingerprint,
                    previous_checkpoint, require_signed,
                    anchor_provider=None,
-                   expected_anchoring_pubkey=None) -> dict:
+                   expected_anchoring_pubkey=None,
+                   expected_anchor_genesis_hash=None,
+                   expected_anchor_cluster=None) -> dict:
     checks = []
     if not isinstance(bundle, dict) or set(bundle) != {
             "format", "checkpoint", "previous_checkpoint", "stores"} \
@@ -1469,25 +1521,77 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                     "an exact prefix" if ok else
                     "no valid consistency proof vs trusted "
                     "previous checkpoint"))
-    # Phase 4 external anchor (audits c1bbc1f A4, 269a036 N1):
-    # anchored credit requires a verifier-pinned anchoring
-    # pubkey AND proof the provider cannot merely assert --
-    # either the recognised SolanaAnchorProvider type (its
-    # fetch re-verifies the anchoring signature locally) or
-    # record-carried evidence this verifier re-checks itself.
-    # ``external_publication = True`` declared by an arbitrary
-    # duck object earns nothing. A record without an explicit
-    # confirmed status, or without a cluster binding, is never
-    # credited as anchored by default. When a pin IS supplied
-    # and the provider is recognised/evidence-bearing, the
-    # anchor is expected: missing, mismatching, unconfirmed,
-    # or provider-error anchors FAIL. An unrecognised provider
-    # with no verifiable evidence earns at most
-    # PASS-UNANCHORED, labelled; a known non-external provider
-    # (local file) presented against a pin FAILs.
+    # Phase 4 external anchor (audits c1bbc1f A4, 269a036 N1,
+    # a3d4844 M1): on-chain anchored credit requires inclusion
+    # established by the recognised SolanaAnchorProvider fetch
+    # (genesis-identified cluster, transaction found in the
+    # pinned key's history, signature re-verified there), and,
+    # when the verifier states an expected genesis/cluster, a
+    # match against THAT expectation. Record-asserted
+    # cluster/genesis/status/slot fields are never trusted.
+    # Evidence from an unrecognised provider proves only a
+    # signature over the memo: PASS-SIGNED-MEMO, anchored
+    # False, never described as on-chain. A record without an
+    # explicit confirmed status, or without a cluster binding,
+    # is never credited as anchored by default. With a pin and
+    # a recognised provider the anchor is expected: missing,
+    # mismatching, wrong-cluster, unconfirmed, or
+    # provider-error anchors FAIL. A known non-external
+    # provider (local file) presented against a pin FAILs.
     anchor_ok = False
+    signed_memo_ok = False
     anchor_detail = None
-    if expected_anchoring_pubkey is not None \
+    # Verifier expectation, validated up front: a malformed or
+    # self-contradictory expectation fails closed rather than
+    # silently matching nothing/everything.
+    expected_genesis = expected_anchor_genesis_hash
+    expected_cluster = expected_anchor_cluster
+    expectation_error = None
+    if expected_genesis is not None:
+        try:
+            raw = _b58decode(expected_genesis)
+            if len(raw) != 32:
+                raise ValueError
+        except Exception:
+            expectation_error = (
+                "expected_anchor_genesis_hash is not canonical "
+                "base58 for 32 bytes")
+    if expected_cluster is not None and (
+            not isinstance(expected_cluster, str)
+            or expected_cluster not in
+            set(_ANCHOR_CLUSTER_GENESIS)
+            | {"custom-unidentified"}):
+        expectation_error = (
+            "expected_anchor_cluster must be a known cluster "
+            "name or custom-unidentified")
+    if expectation_error is None \
+            and expected_genesis is not None \
+            and expected_cluster is not None:
+        known = _ANCHOR_GENESIS_CLUSTERS.get(expected_genesis)
+        if known is not None and known != expected_cluster:
+            expectation_error = (
+                "expected_anchor_genesis_hash and "
+                "expected_anchor_cluster contradict each other")
+        if known is None and expected_cluster in \
+                _ANCHOR_CLUSTER_GENESIS:
+            expectation_error = (
+                "expected_anchor_cluster is a known cluster "
+                "but expected_anchor_genesis_hash is not its "
+                "genesis hash")
+    if expectation_error is not None:
+        checks.append(_check(
+            "checkpoint:onchain_anchor", False,
+            expectation_error + "; refusing anchor credit "
+            "against a malformed verifier expectation"))
+    elif (expected_genesis is not None
+            or expected_cluster is not None) \
+            and expected_anchoring_pubkey is None:
+        checks.append(_check(
+            "checkpoint:onchain_anchor", False,
+            "expected anchor genesis/cluster supplied without "
+            "a pinned expected_anchoring_pubkey: the anchor "
+            "check cannot run"))
+    elif expected_anchoring_pubkey is not None \
             and anchor_provider is None:
         checks.append(_check(
             "checkpoint:onchain_anchor", False,
@@ -1545,12 +1649,13 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                     "checkpoint:onchain_anchor", False,
                     f"anchor lookup failed closed: "
                     f"{type(exc).__name__}: {exc}"))
-            evidence_ok = isinstance(record, dict) and \
-                _anchor_evidence_ok(
+            evidence_payload = None
+            if isinstance(record, dict) and not recognised:
+                evidence_payload = _anchor_evidence_payload(
                     record, cp, signer_fp,
                     expected_anchoring_pubkey)
             if record is not None and not recognised \
-                    and not evidence_ok:
+                    and evidence_payload is None:
                 # Self-declared external publication with no
                 # evidence the verifier can check: assertion,
                 # not anchor (N1). Labelled, never credited,
@@ -1579,7 +1684,95 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                         "unrecognised anchor provider returned "
                         "no record and no verifiable evidence: "
                         "no anchored credit"))
+            elif record is not None and not recognised:
+                # M1: evidence proves a signature, not
+                # inclusion. Credit exactly that, labelled,
+                # and only when the memo's own genesis binding
+                # does not contradict the verifier's expected
+                # genesis/cluster. Record-asserted
+                # status/slot/cluster are ignored.
+                memo_genesis = evidence_payload.get(
+                    "genesis_hash")
+                want_genesis = expected_genesis or (
+                    _ANCHOR_CLUSTER_GENESIS.get(
+                        expected_cluster)
+                    if expected_cluster else None)
+                record_matches = \
+                    record.get("seq") == cp["seq"] \
+                    and record.get("checkpoint_hash") \
+                    == cp["hash"] \
+                    and record.get("signer_fingerprint") \
+                    == signer_fp \
+                    and record.get("anchoring_pubkey") \
+                    == expected_anchoring_pubkey
+                if not record_matches:
+                    checks.append(_warn(
+                        "checkpoint:external_anchor",
+                        "signed-memo evidence does not match "
+                        "this checkpoint/record identity "
+                        "(seq/hash/signer/pubkey); no credit"))
+                elif want_genesis is not None \
+                        and memo_genesis != want_genesis:
+                    checks.append(_warn(
+                        "checkpoint:external_anchor",
+                        "signed memo is bound to genesis "
+                        f"{memo_genesis or 'none (legacy v1)'}"
+                        ", not the verifier-expected genesis "
+                        f"{want_genesis} (cluster "
+                        f"{expected_cluster or _ANCHOR_GENESIS_CLUSTERS.get(want_genesis)}"
+                        "); a signed memo for another cluster "
+                        "earns no credit for the claimed "
+                        "cluster, and inclusion was not proven "
+                        "in any case"))
+                else:
+                    signed_memo_ok = True
+                    checks.append(_warn(
+                        "checkpoint:signed_memo",
+                        "signed-memo evidence verified: the "
+                        "pinned anchoring key signed the exact "
+                        f"anchor memo for seq {cp['seq']} "
+                        f"(memo genesis "
+                        f"{memo_genesis or 'none (legacy v1, no cluster binding)'}"
+                        "). This proves a signature only -- "
+                        "NOT on-chain inclusion, confirmation, "
+                        "slot, or cluster; the transaction may "
+                        "never have been submitted. Anchored "
+                        "credit requires the recognised Solana "
+                        "provider fetch."))
             elif record is not None:
+                # Recognised provider: inclusion via its fetch.
+                # Cluster/genesis come from the provider's
+                # genesis identification, cross-checked against
+                # the record and the verifier expectation --
+                # never from record assertion alone.
+                provider_genesis = getattr(
+                    anchor_provider, "genesis_hash", None)
+                provider_cluster = getattr(
+                    anchor_provider, "cluster", None)
+                provider_source = getattr(
+                    anchor_provider, "cluster_source", None)
+                genesis_ok = isinstance(provider_genesis, str) \
+                    and record.get("genesis_hash") \
+                    == provider_genesis
+                if expected_genesis is not None:
+                    genesis_ok = genesis_ok and \
+                        provider_genesis == expected_genesis
+                cluster_ok = isinstance(provider_cluster, str) \
+                    and record.get("cluster") == provider_cluster
+                if expected_cluster is not None:
+                    cluster_ok = cluster_ok and \
+                        provider_cluster == expected_cluster
+                    # A declared-not-verified cluster label
+                    # cannot satisfy a known-cluster
+                    # expectation; only genesis identification
+                    # (or an explicit expected genesis match
+                    # above) can.
+                    if expected_cluster in \
+                            _ANCHOR_CLUSTER_GENESIS \
+                            and provider_source \
+                            != "genesis-hash" \
+                            and expected_genesis is None:
+                        cluster_ok = False
                 record_ok = isinstance(record, dict) \
                     and record.get("seq") == cp["seq"] \
                     and record.get("checkpoint_hash") == cp["hash"] \
@@ -1589,19 +1782,16 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                     and record.get("status") == "anchored" \
                     and record.get("cluster_binding") in (
                         "genesis-bound", "legacy-unbound") \
-                    and (recognised or evidence_ok)
+                    and genesis_ok and cluster_ok
                 anchor_ok = bool(record_ok)
                 if record_ok:
                     binding = record.get("cluster_binding")
                     anchor_detail = (
-                        (f"on-chain anchor matches checkpoint hash "
-                         if recognised else
-                         "externally anchored record with "
-                         "verifier-checked evidence matches "
-                         "checkpoint hash ")
-                        + f"for seq {cp['seq']} (cluster "
-                        f"{record.get('cluster')}, cluster source "
-                        f"{record.get('cluster_source')}, tx "
+                        "on-chain anchor matches checkpoint hash "
+                        f"for seq {cp['seq']} (cluster "
+                        f"{provider_cluster}, cluster source "
+                        f"{provider_source}, genesis "
+                        f"{provider_genesis}, tx "
                         f"{record.get('tx_signature')}, slot "
                         f"{record.get('slot')}"
                         + (", legacy v1 memo without cluster "
@@ -1614,11 +1804,13 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                 checks.append(_check(
                     "checkpoint:onchain_anchor", anchor_ok,
                     anchor_detail or
-                    "anchor does not match this checkpoint "
+                    "anchor does not match this checkpoint or "
+                    "the verifier-expected genesis/cluster "
                     "(seq/hash/signer/pubkey/explicit-anchored-"
-                    "status/cluster-binding mismatch); a "
-                    "replaced checkpoint is exactly what the "
-                    "anchor exists to catch"))
+                    "status/cluster-binding/genesis/cluster "
+                    "mismatch); a replaced checkpoint or a "
+                    "wrong-cluster anchor is exactly what the "
+                    "anchor check exists to catch"))
     failed = any(c["status"] == "fail" for c in checks)
     anchored = bool(
         signed and signature_ok and not failed and (
@@ -1628,6 +1820,10 @@ def _verify_bundle(bundle, *, expected_fingerprint,
         status = "FAIL"
     elif anchored:
         status = "PASS"
+    elif signed_memo_ok:
+        # M1: signature proven, inclusion not. Distinct
+        # non-success status, anchored stays False.
+        status = "PASS-SIGNED-MEMO"
     else:
         status = "PASS-UNANCHORED"
         reasons = []
@@ -1654,8 +1850,8 @@ def _verify_bundle(bundle, *, expected_fingerprint,
         elif anchor_provider is not None and not anchor_ok:
             reasons.append(
                 "anchor provider earned no anchored credit "
-                "(unrecognised type and no verifier-checked "
-                "evidence)")
+                "(unrecognised type; evidence, if any, proves "
+                "a signed memo only, not on-chain inclusion)")
         checks.append(_warn(
             "checkpoint:anchor",
             "UNANCHORED: " + "; ".join(reasons or
@@ -1672,7 +1868,9 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                 if anchor_ok and not pinned else
                 "pinned signer fingerprint")))
     return {"status": status, "signed": signed,
-            "anchored": anchored, "signer_id": signer_id,
+            "anchored": anchored,
+            "signed_memo": bool(signed_memo_ok and not failed),
+            "signer_id": signer_id,
             "signer_fingerprint": signer_fp, "checks": checks}
 
 

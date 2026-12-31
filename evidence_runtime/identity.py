@@ -76,7 +76,7 @@ import os
 import re
 import secrets
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -264,6 +264,12 @@ class KeyPair:
     """An Ed25519 keypair. The private seed never appears in repr,
     artifacts, or logs; save_private() writes it mode 0600."""
     _seed: bytes
+    # Where the key was loaded from / saved to, when known.
+    # Lets consumers (e.g. Solana anchoring pending state)
+    # derive sibling state paths deterministically. Never
+    # part of equality/repr; the seed still never leaks.
+    source_path: Path | None = field(
+        default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self._seed, (bytes, bytearray)) \
@@ -324,6 +330,7 @@ class KeyPair:
             raise
         # O_EXCL create honours umask; force exactly 0600.
         os.chmod(path, 0o600)
+        self.source_path = path
         return path
 
     @classmethod
@@ -345,7 +352,9 @@ class KeyPair:
             seed = bytes.fromhex(raw)
         except ValueError as exc:
             raise ValueError(f"key file is not hex seed: {exc}") from exc
-        return cls(seed)
+        keypair = cls(seed)
+        keypair.source_path = path
+        return keypair
 
 # ------------------------------------------------------------------
 # Identity registry: hash-chained event log + lifecycle + delegation.

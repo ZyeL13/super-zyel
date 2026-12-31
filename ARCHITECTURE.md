@@ -102,7 +102,11 @@ only), and outcome evaluation beyond step verdicts.
   labelled; snapshot always carries provenance/age/expiry. Working
   items are not facts and earn zero fact credit: promotion goes
   through semantic memory's gate with evidence or stays
-  unverified. Limits, plainly: an explicit store, not an attention
+  unverified, is bound to the claim triple and source declared
+  when the item entered the set (mismatch refused, contested
+  landing leaves the item active), validates everything before
+  asserting so a failed promotion leaves no trusted fact, and
+  due-but-unswept items refuse promote/update/resolve. Limits, plainly: an explicit store, not an attention
   mechanism; nothing decides salience or binds items to a context
   window.
 
@@ -119,9 +123,14 @@ embryo (`evidence_runtime/calibration.py`): predictions recorded
 with stated confidence before outcomes are known, outcomes resolved
 only through the gate with evidence, Brier/reliability-bins/ECE
 derived from the recorded pairs, INSUFFICIENT below 20 resolved
-with no score claimed, per-bin suggestion labelled
-suggestion_not_applied and never auto-applied. Fact confidence can
-register as a prediction and supersede resolves it false. Missing:
+with no score claimed (the floor cannot be lowered by parameter,
+and subgroup/bin scores below it are withheld, counts only),
+per-bin suggestion labelled suggestion_not_applied and never
+auto-applied. Fact confidence can register as a prediction only
+bound to a real semantic fact at its derived confidence, with
+registration time as creation time, already-decided facts
+refused, and fact predictions resolve only via the fact-status
+path; supersede resolves it false. Missing:
 contradiction detection beyond exact matching, self-critique that
 feeds the learning loop automatically, and any defence against
 selection bias in which predictions get registered.
@@ -268,17 +277,23 @@ Original data stays off-chain, encrypted, access-controlled.
    after the transaction is observed confirmed -- before that
    it is submitted-unconfirmed. The pending submission is
    persisted before sending, and the safe shape is the
-   default shape (a3d4844 M2): the pending path is derived
-   deterministically (explicit path, else per-pubkey file in
-   an explicit state dir, else beside the key file the
-   keypair was loaded from), publish with no derivable path
+   default shape (a3d4844 M2, ee34709 S2): the pending path is
+   derived from the anchoring pubkey in a canonical state dir
+   (explicit path/dir, else $SUPER_ZYEL_STATE_DIR /
+   $XDG_STATE_HOME/super-zyel / ~/.local/state/super-zyel for
+   a keypair loaded from file), never from key-file location,
+   so a copied key shares pending state; relative paths are
+   absolutized. Publish with no derivable path
    is refused unless explicitly accepted under a
    none-accepted-no-reconciliation label in the record, and
    corrupted/tampered pending state (implausible validity
    height or submitted_at, cluster/genesis identity
    mismatch) fails closed before any fee. Publishers sharing
    one key must share one pending path; the derived shapes
-   do. Publish check+send is serialised per anchoring key --
+   do, and pending writes merge with on-disk state removing
+   only the writer's own entries, so a holder that loses the
+   lock cannot clobber the current holder's reconciliation
+   state (ee34709 S3). Publish check+send is serialised per anchoring key --
    in-process lock plus a cross-process lockfile beside the
    pending state carrying an ownership token and heartbeat
    (a3d4844 M3: release removes only a lock still owned,
@@ -286,7 +301,13 @@ Original data stays off-chain, encrypted, access-controlled.
    keeps it from going stale, ownership is re-validated
    immediately before sendTransaction) -- with a post-send
    conflict re-check, so parallel conflicting publishes
-   cannot both anchor (N3). Fetch pins
+   cannot both anchor (N3); the pending entry is persisted
+   before send, so a lock stealer sees the conflicting
+   pending entry and refuses. A pause longer than the stale
+   bound between final validation and the RPC send remains
+   an irreducible window, documented in the module, with
+   post-send detection surfacing a poisoned seq instead of
+   reporting anchored (ee34709 S4). Fetch pins
    the anchoring pubkey (anyone can memo anything), paginates
    the key's whole visible history with an explicit
    search-incomplete failure at the bound (A3), trusts no
@@ -300,7 +321,9 @@ Original data stays off-chain, encrypted, access-controlled.
    `verify_bundle` integration (A4, 269a036 N1, a3d4844 M1):
    anchored credit requires a verifier-pinned anchoring
    pubkey AND on-chain inclusion established by the
-   recognised SolanaAnchorProvider fetch, checked against
+   recognised SolanaAnchorProvider fetch (exact class identity,
+   not module/qualname strings a duck can spoof, ee34709 S1;
+   the record's evidence is re-verified even then), checked against
    the verifier's expected genesis/cluster when supplied
    (the shipped CLI defaults to devnet genesis);
    record-asserted cluster/genesis/status/slot fields are

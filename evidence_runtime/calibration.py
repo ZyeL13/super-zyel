@@ -15,17 +15,30 @@ predate the prediction.
 
 Minimum-n honesty: below ``MIN_RESOLVED`` resolved predictions the
 report status is INSUFFICIENT with counts only -- no Brier, no ECE,
-no calibration claim from a handful of outcomes. The per-bin
-observed frequency is reported as a labelled suggestion
-(``suggestion_not_applied``); it is never auto-applied to fact
-confidence or anywhere else. Adjusting confidence is an operator
-decision, recorded elsewhere if taken.
+no calibration claim from a handful of outcomes. ``min_resolved``
+can only raise that floor, never lower it, and the same floor
+withholds subgroup (by_source/by_kind) scores and per-bin
+mean/observed/gap: a group or bin below the floor exposes counts
+only. The per-bin observed frequency is reported as a labelled
+suggestion (``suggestion_not_applied``) only for bins at or above
+the floor; it is never auto-applied to fact confidence or
+anywhere else. Adjusting confidence is an operator decision,
+recorded elsewhere if taken.
 
 Integration: a semantic fact's derived confidence can be registered
-as a prediction at assert time (opt-in), and its later supersede
-(outcome false) or continued trusted status (outcome true) resolves
-it -- still through the gate, with outcome evidence supplied by the
-resolver. Plan-step forecasts register the same way by reference.
+as a prediction (opt-in) only through
+``register_fact_prediction(fact, memory)``, which binds to a real
+``MemoryFact`` verified against that ``SemanticMemory`` (same id,
+triple, source, derived confidence, status); duck-typed or
+tampered facts are refused, as are superseded/contested/unverified
+facts (already decided, or confidence is a cap rather than a
+belief). Registration time is the prediction's creation time --
+never backdated to the fact's ``asserted_at``, which is recorded
+separately as ``fact_asserted_at``. Fact predictions resolve only
+through ``resolve_fact_prediction`` (superseded -> false, trusted
+-> true, contested refuses); the generic ``resolve()`` refuses
+kind=fact so the contested guard cannot be bypassed. Plan-step
+forecasts register the same way by reference.
 
 Honest limits: calibration measures stated confidence against
 RECORDED outcomes. Outcome evidence carries the same disclosed H4
@@ -50,6 +63,7 @@ from .gate import (ANY_EVIDENCE_CLAIM_TYPES,
                    CANONICAL_REQUIRED_EVIDENCE, DEFAULT_CLAIM_TYPES,
                    evaluate, recognised_kinds_for)
 from .ledger import ReceiptLedger
+from .memory import MemoryFact, SemanticMemory
 from .schema import (GENESIS, Action, Claim, EvidenceRef, Outcome,
                      Receipt, canonical, now_iso, sha256_hex)
 
@@ -64,7 +78,11 @@ _RECORD_KEYS = {"seq", "event", "at", "prediction_id", "prediction",
                 "outcome", "claim", "verdict", "receipt",
                 "prev_hash", "hash"}
 _PREDICTION_KEYS = {"id", "statement", "confidence", "source",
-                    "kind", "ref_id", "created_at"}
+                    "kind", "ref_id", "created_at",
+                    "fact_asserted_at"}
+# Pre-binding logs carry no fact_asserted_at; they still load
+# (normalised to None) rather than failing on old history.
+_LEGACY_PREDICTION_KEYS = _PREDICTION_KEYS - {"fact_asserted_at"}
 _CLAIM_KEYS = {"id", "action", "claim_type", "statement",
                "required_evidence", "evidence", "created_at"}
 _ACTION_KEYS = {"id", "actor", "kind", "description", "metadata"}
@@ -108,9 +126,16 @@ def _check_confidence(value) -> float:
     return value
 
 
+def _normalise_ref(ref_id: str) -> str:
+    """Reference dedupe key: strip + casefold, so alias spellings
+    of one reference cannot double-count a prediction (S2-7)."""
+    return ref_id.strip().casefold()
+
+
 def _validate_prediction(prediction) -> None:
     if not isinstance(prediction, dict) \
-            or set(prediction) != _PREDICTION_KEYS:
+            or set(prediction) not in (_PREDICTION_KEYS,
+                                       _LEGACY_PREDICTION_KEYS):
         raise ValueError(
             f"prediction must have exactly {sorted(_PREDICTION_KEYS)}")
     if not isinstance(prediction["id"], str) \
@@ -129,6 +154,17 @@ def _validate_prediction(prediction) -> None:
         _check_text("ref_id", prediction["ref_id"])
     if not _is_iso_ts(prediction["created_at"]):
         raise ValueError("prediction created_at must be ISO")
+    fact_asserted_at = prediction.get("fact_asserted_at")
+    if fact_asserted_at is not None:
+        if prediction["kind"] != "fact" \
+                or not _is_iso_ts(fact_asserted_at):
+            raise ValueError(
+                "fact_asserted_at is fact-kind only and must be ISO")
+        if datetime.fromisoformat(fact_asserted_at) \
+                > datetime.fromisoformat(prediction["created_at"]):
+            raise ValueError(
+                "fact prediction created before the fact was "
+                "asserted")
 
 
 def _rederive_verdict(claim: dict, verdict: dict) -> None:
@@ -327,12 +363,16 @@ class Prediction:
     resolved_at: str | None
     record_seq: int
     record_hash: str
+    # Fact predictions only: when the fact was asserted, recorded
+    # separately from (never as) the registration/creation time.
+    fact_asserted_at: str | None = None
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in (
             "id", "statement", "confidence", "source", "kind",
             "ref_id", "created_at", "status", "outcome",
-            "resolved_at", "record_seq", "record_hash")}
+            "resolved_at", "record_seq", "record_hash",
+            "fact_asserted_at")}
 
 
 @dataclass
@@ -440,16 +480,21 @@ class CalibrationStore:
                     raise ValueError(
                         "prediction record carries resolution fields")
                 _validate_prediction(record["prediction"])
-                prediction = record["prediction"]
+                prediction = dict(record["prediction"])
+                prediction.setdefault("fact_asserted_at", None)
                 if prediction["id"] != record["prediction_id"] \
                         or prediction["created_at"] != record["at"]:
                     raise ValueError(
                         "prediction record does not bind its prediction")
                 if prediction["ref_id"] is not None:
-                    key = (prediction["kind"], prediction["ref_id"])
+                    # One reference, one prediction: normalised
+                    # (strip+casefold) and across kinds, so alias
+                    # or kind-switched refs cannot double-count.
+                    key = _normalise_ref(prediction["ref_id"])
                     if key in seen_refs:
                         raise ValueError(
-                            f"duplicate prediction for {key}: one "
+                            f"duplicate prediction for ref "
+                            f"{prediction['ref_id']!r}: one "
                             "reference, one prediction, no double count")
                     seen_refs.add(key)
                 predictions[prediction["id"]] = {
@@ -510,7 +555,23 @@ class CalibrationStore:
                             created_at: str | None = None,
                             **kwargs) -> Prediction:
         """Record a prediction with its stated confidence, before
-        the outcome is known. Scores are never accepted here."""
+        the outcome is known. Scores are never accepted here, and
+        kind="fact" is refused: fact predictions bind to semantic
+        memory through register_fact_prediction, never to a
+        caller-asserted confidence/ref."""
+        if kind == "fact":
+            raise ValueError(
+                "kind='fact' predictions must register through "
+                "register_fact_prediction(fact, memory), bound to "
+                "a verified semantic fact")
+        return self._register(
+            statement, confidence, source=source, kind=kind,
+            ref_id=ref_id, created_at=created_at,
+            fact_asserted_at=None, **kwargs)
+
+    def _register(self, statement, confidence, *, source, kind,
+                  ref_id, created_at, fact_asserted_at,
+                  **kwargs) -> Prediction:
         if kwargs:
             raise ValueError(
                 f"unexpected arguments {sorted(kwargs)}: calibration "
@@ -529,18 +590,21 @@ class CalibrationStore:
             raise ValueError("created_at must be an ISO timestamp")
         state = self._state()
         if ref_id is not None and any(
-                s["prediction"]["kind"] == kind
-                and s["prediction"]["ref_id"] == ref_id
+                s["prediction"]["ref_id"] is not None
+                and _normalise_ref(s["prediction"]["ref_id"])
+                == _normalise_ref(ref_id)
                 for s in state["predictions"].values()):
             raise ValueError(
-                f"duplicate prediction for ({kind}, {ref_id}): one "
-                "reference, one prediction")
+                f"duplicate prediction for ref {ref_id!r}: one "
+                "reference, one prediction (alias/kind variants "
+                "included)")
         pred_count = sum(1 for r in self._log.records
                          if r["event"] == "prediction") + 1
         prediction = {
             "id": f"pred-{pred_count:06d}", "statement": statement,
             "confidence": confidence, "source": source, "kind": kind,
-            "ref_id": ref_id, "created_at": created_at}
+            "ref_id": ref_id, "created_at": created_at,
+            "fact_asserted_at": fact_asserted_at}
         self._log.append({
             "event": "prediction", "at": created_at,
             "prediction_id": prediction["id"],
@@ -548,18 +612,76 @@ class CalibrationStore:
             "claim": None, "verdict": None, "receipt": None})
         return self.get(prediction["id"])
 
-    def register_fact_prediction(self, fact, *,
-                                 created_at: str | None = None
-                                 ) -> Prediction:
-        """Opt-in integration: a semantic fact's DERIVED confidence
-        becomes the stated confidence of a prediction that the fact
-        holds. Unverified facts (confidence 0.0) cannot register."""
-        confidence = _check_confidence(getattr(fact, "confidence", None))
-        return self.register_prediction(
-            f"{fact.subject} {fact.predicate} is {fact.value!r}",
-            confidence, source=fact.source, kind="fact",
-            ref_id=fact.id,
-            created_at=created_at or fact.asserted_at)
+    def register_fact_prediction(self, fact, memory=None, *,
+                                 created_at: str | None = None,
+                                 **kwargs) -> Prediction:
+        """Opt-in integration, bound (S2-6/S2-7): a semantic fact's
+        DERIVED confidence becomes the stated confidence of a
+        prediction that the fact holds.
+
+        ``fact`` must be exactly a MemoryFact and ``memory`` the
+        SemanticMemory it lives in; the fact is re-read from
+        memory and id/triple/source/confidence/status/asserted_at
+        must match the stored fact, so duck-typed, fabricated, or
+        tampered facts refuse. Only trusted facts register:
+        superseded (outcome already decided), contested
+        (confidence is a 0.40 cap, not a belief, and resolution
+        would refuse), and unverified facts all refuse.
+
+        Creation time is registration time (default now), never
+        backdated to ``fact.asserted_at`` -- that is recorded
+        separately as ``fact_asserted_at``. An explicit
+        ``created_at`` before the fact was asserted is refused;
+        explicit timestamps remain caller attestations, as
+        everywhere in this runtime (no wall-clock anchor)."""
+        if kwargs:
+            raise ValueError(f"unexpected arguments {sorted(kwargs)}")
+        if type(fact) is not MemoryFact:
+            raise ValueError(
+                "fact prediction requires a real MemoryFact from "
+                "semantic memory, not a duck-typed object")
+        if type(memory) is not SemanticMemory:
+            raise ValueError(
+                "register_fact_prediction requires the "
+                "SemanticMemory the fact lives in: "
+                "register_fact_prediction(fact, memory)")
+        stored = memory.get(fact.id)
+        if stored is None:
+            raise ValueError(
+                f"fact {fact.id!r} not in semantic memory; "
+                "refusing an unbound fact prediction")
+        if (stored.subject, stored.predicate, stored.source,
+                stored.status, stored.asserted_at,
+                stored.record_hash) != (
+                fact.subject, fact.predicate, fact.source,
+                fact.status, fact.asserted_at, fact.record_hash) \
+                or canonical(stored.value) != canonical(fact.value) \
+                or stored.confidence != fact.confidence:
+            raise ValueError(
+                "fact does not match the fact stored in semantic "
+                "memory (triple/source/confidence/status differ); "
+                "refusing a tampered fact prediction")
+        if stored.status != "trusted":
+            raise ValueError(
+                f"fact is {stored.status}: only trusted facts "
+                "register as predictions (superseded is already "
+                "decided, contested confidence is a cap, "
+                "unverified earned nothing)")
+        created_at = created_at or now_iso()
+        if not _is_iso_ts(created_at):
+            raise ValueError("created_at must be an ISO timestamp")
+        if datetime.fromisoformat(created_at) < datetime.fromisoformat(
+                stored.asserted_at):
+            raise ValueError(
+                "fact prediction cannot be created before the "
+                "fact was asserted")
+        return self._register(
+            f"{stored.subject} {stored.predicate} is "
+            f"{stored.value!r}",
+            _check_confidence(stored.confidence),
+            source=stored.source, kind="fact", ref_id=stored.id,
+            created_at=created_at,
+            fact_asserted_at=stored.asserted_at)
 
     def resolve(self, prediction_id, outcome, *, source,
                 evidence=None, evidence_data=None,
@@ -567,7 +689,30 @@ class CalibrationStore:
                 **kwargs) -> ResolveResult:
         """Resolve through the gate. The caller asserts the outcome
         and brings evidence; the gate decides. A non-ACCEPTED
-        verdict is recorded as an attempt and resolves nothing."""
+        verdict is recorded as an attempt and resolves nothing.
+
+        kind=fact predictions refuse here (S2-7): they resolve
+        only through resolve_fact_prediction, so the contested/
+        undecided refusal cannot be bypassed by asserting an
+        outcome directly."""
+        entry = self._state()["predictions"].get(prediction_id) \
+            if isinstance(prediction_id, str) else None
+        if entry is not None \
+                and entry["prediction"]["kind"] == "fact":
+            raise ValueError(
+                "fact predictions resolve only through "
+                "resolve_fact_prediction(prediction_id, memory); "
+                "generic resolve would bypass the contested/"
+                "undecided refusal")
+        return self._resolve(
+            prediction_id, outcome, source=source,
+            evidence=evidence, evidence_data=evidence_data,
+            resolved_at=resolved_at, **kwargs)
+
+    def _resolve(self, prediction_id, outcome, *, source,
+                 evidence=None, evidence_data=None,
+                 resolved_at: str | None = None,
+                 **kwargs) -> ResolveResult:
         if kwargs:
             raise ValueError(
                 f"unexpected arguments {sorted(kwargs)}: verdicts "
@@ -647,7 +792,12 @@ class CalibrationStore:
         """Resolve a fact prediction from the fact's current status:
         superseded -> false, trusted -> true, contested/unverified
         refuses (the outcome is not known yet). Still gate-judged
-        with resolver-supplied outcome evidence."""
+        with resolver-supplied outcome evidence. The memory must
+        be a real SemanticMemory holding the same fact (statement
+        and source binding), not another store reusing the id."""
+        if type(memory) is not SemanticMemory:
+            raise ValueError(
+                "resolve_fact_prediction requires a SemanticMemory")
         state = self._state()
         entry = state["predictions"].get(prediction_id) \
             if isinstance(prediction_id, str) else None
@@ -660,6 +810,12 @@ class CalibrationStore:
         if fact is None:
             raise ValueError(
                 f"fact {prediction['ref_id']} not in semantic memory")
+        if prediction["statement"] != (
+                f"{fact.subject} {fact.predicate} is {fact.value!r}") \
+                or prediction["source"] != fact.source:
+            raise ValueError(
+                "fact in this memory does not match the fact "
+                "prediction's statement/source binding")
         if fact.status == "superseded":
             outcome = False
         elif fact.status == "trusted":
@@ -668,7 +824,7 @@ class CalibrationStore:
             raise ValueError(
                 f"fact is {fact.status}: outcome not known yet, "
                 "refusing to resolve")
-        return self.resolve(
+        return self._resolve(
             prediction_id, outcome, source=source, evidence=evidence,
             evidence_data=evidence_data, resolved_at=resolved_at)
 
@@ -689,7 +845,8 @@ class CalibrationStore:
             else "unresolved",
             outcome=entry["outcome"],
             resolved_at=entry["resolved_at"],
-            record_seq=entry["seq"], record_hash=entry["hash"])
+            record_seq=entry["seq"], record_hash=entry["hash"],
+            fact_asserted_at=p.get("fact_asserted_at"))
 
     def predictions(self) -> list[Prediction]:
         return [self.get(pid)
@@ -697,21 +854,34 @@ class CalibrationStore:
 
     def report(self, *, min_resolved: int = MIN_RESOLVED
                ) -> CalibrationReport:
+        """Calibration report. ``min_resolved`` may only RAISE the
+        floor above MIN_RESOLVED, never lower it (S2-4): a smaller
+        value is clamped to MIN_RESOLVED and the report carries
+        the effective floor. Groups and bins below the floor
+        expose counts only (S2-5)."""
         if type(min_resolved) is not int or min_resolved < 1:
             raise ValueError("min_resolved must be a positive int")
+        floor = max(MIN_RESOLVED, min_resolved)
         state = self._state()
         entries = list(state["predictions"].values())
         resolved = [e for e in entries if e["outcome"] is not None]
         pairs = [(e["prediction"]["confidence"], e["outcome"])
                  for e in resolved]
-        if len(resolved) < min_resolved:
+        if len(resolved) < floor:
             return CalibrationReport(
                 status="INSUFFICIENT", resolved=len(resolved),
                 unresolved=len(entries) - len(resolved),
-                attempts=state["attempts"], min_resolved=min_resolved,
+                attempts=state["attempts"], min_resolved=floor,
                 brier=None, ece=None, bins=(), by_source={},
                 by_kind={}, suggestion=None)
         brier, ece, bins = _metrics(pairs)
+        # Withhold per-bin scores below the floor; the aggregate
+        # Brier/ECE above are computed over >= floor outcomes.
+        for b in bins:
+            if b["count"] < floor:
+                b["mean_predicted"] = None
+                b["observed_frequency"] = None
+                b["gap"] = None
 
         def breakdown(key: str) -> dict:
             groups: dict[str, list] = {}
@@ -720,29 +890,34 @@ class CalibrationStore:
                     (e["prediction"]["confidence"], e["outcome"]))
             out = {}
             for name in sorted(groups):
-                g_brier, g_ece, _ = _metrics(groups[name])
-                out[name] = {
-                    "resolved": len(groups[name]),
-                    "brier": g_brier, "ece": g_ece,
-                    "status": "CALIBRATED"
-                    if len(groups[name]) >= min_resolved
-                    else "INSUFFICIENT"}
+                if len(groups[name]) >= floor:
+                    g_brier, g_ece, _ = _metrics(groups[name])
+                    out[name] = {
+                        "resolved": len(groups[name]),
+                        "brier": g_brier, "ece": g_ece,
+                        "status": "CALIBRATED"}
+                else:
+                    out[name] = {
+                        "resolved": len(groups[name]),
+                        "brier": None, "ece": None,
+                        "status": "INSUFFICIENT"}
             return out
 
         suggestion = {
             "label": "suggestion_not_applied",
-            "note": "observed frequency per bin; never auto-applied "
-                    "to fact confidence",
+            "note": "observed frequency per bin at or above the "
+                    "minimum-n floor; never auto-applied to fact "
+                    "confidence",
             "bins": [
                 {"lo": b["lo"], "hi": b["hi"], "count": b["count"],
                  "suggested_confidence": b["observed_frequency"]
-                 if b["count"] >= 5 else None}
+                 if b["count"] >= floor else None}
                 for b in bins],
         }
         return CalibrationReport(
             status="CALIBRATED", resolved=len(resolved),
             unresolved=len(entries) - len(resolved),
-            attempts=state["attempts"], min_resolved=min_resolved,
+            attempts=state["attempts"], min_resolved=floor,
             brier=brier, ece=ece, bins=tuple(bins),
             by_source=breakdown("source"), by_kind=breakdown("kind"),
             suggestion=suggestion)

@@ -64,29 +64,61 @@ Safety rails:
     (audit 269a036 N2). The safe shape is the default shape
     (audit a3d4844 M2): the pending path is derived
     deterministically -- explicit ``pending_state_path``, else
-    ``pending_state_dir``/anchor-pending-<pubkey>.json, else
-    beside the anchoring key file when the keypair was loaded
-    from one -- and publish with NO derivable pending path is
-    refused unless the operator explicitly passes
+    ``pending_state_dir``/anchor-pending-<pubkey>.json, else,
+    for a keypair loaded from / saved to a key file, the
+    canonical per-pubkey state dir (``SUPER_ZYEL_STATE_DIR``,
+    else ``$XDG_STATE_HOME/super-zyel``, else
+    ``~/.local/state/super-zyel``; created 0700). Pending
+    identity is keyed to the anchoring pubkey (genesis checked
+    inside the file), NEVER to the key file's location: a
+    copied/moved/relative-spelled key file is the same key and
+    must share pending state, not silently split it and
+    double-pay under a ``persisted`` label (audit ee34709
+    S2). Explicit relative pending paths/dirs are absolutized
+    at construction so cwd cannot split state either. Publish
+    with NO derivable pending path (in-memory key, no explicit
+    path/dir) is refused unless the operator explicitly passes
     ``accept_no_reconciliation=True``, labelled
     ``reconciliation: none-accepted-no-reconciliation`` in
     every publish record. A corrupted/tampered pending file
     fails closed before any fee. Publishers sharing one
     anchoring key must share one pending path (the derived
-    shapes do); mismatched explicit paths cannot see each
-    other's pending state, though a pending file written for
-    a different pubkey/genesis is refused where detectable.
+    shapes do); mismatched explicit paths / state dirs /
+    filesystems cannot see each other's pending state, though
+    a pending file written for a different pubkey/genesis is
+    refused where detectable. Pending writes merge with
+    on-disk state re-read under a still-valid lock and only
+    ever remove entries this critical section wrote (matched
+    by tx signature / checkpoint hash); a holder that lost
+    its lock does not write pending state at all, so its
+    cleanup cannot clobber the current holder's entry
+    (audit ee34709 S3).
   * Publish check+send is serialised (audit 269a036 N3): an
     in-process lock per anchoring pubkey, plus a cross-process
     lockfile beside the pending state carrying an ownership
-    token + heartbeat (audit a3d4844 M3): release removes
-    only a lock the releaser still owns, a live holder's
-    heartbeat keeps its lock from going stale, stealing is
-    rename-and-check, and ownership is re-validated
-    immediately before sendTransaction -- a holder that lost
-    its lock aborts before paying. A post-send conflict
-    re-check surfaces a poisoned seq instead of both racers
-    reporting anchored.
+    token + heartbeat (audit a3d4844 M3): release is
+    rename-and-check (act on the renamed file, verify token,
+    restore a successor's lock), heartbeat refreshes the held
+    inode via its open fd (never a successor's lock at the
+    path), stealing is rename-and-check, and ownership token
+    + lock-mtime freshness + the pre-written pending entry
+    are re-validated immediately before sendTransaction -- a
+    holder that lost its lock aborts before paying. The
+    pending entry is persisted BEFORE send, so a stealer that
+    acquires the lock during a holder pause sees the
+    conflicting submitted-unconfirmed entry for the seq and
+    refuses instead of anchoring a conflicting hash
+    (audit ee34709 S4). A post-send re-check (lock ownership
+    + fetch conflict) surfaces a poisoned seq instead of
+    reporting anchored. Irreducible window, stated plainly:
+    a process pause longer than ``lock_stale_seconds``
+    between the final pre-send validation and the RPC send
+    cannot be closed by a file lock alone; it is mitigated
+    (pending-conflict refusal by the stealer, post-send
+    poison detection, never reporting anchored on detected
+    conflict/lock loss), not eliminated -- and none of it
+    applies across mismatched pending paths/filesystems or
+    after an operator manually clears pending state.
   * Balance is checked before sending; an unfunded anchoring
     key fails with a clear error, never a half-sent claim.
   * Airdrop helper is devnet/testnet only and reports faucet
@@ -194,6 +226,28 @@ MAX_PENDING_ENTRIES = 10_000
 MAX_PENDING_HEIGHT_SKEW = 1_000
 MAX_PENDING_AGE_SECONDS = 7 * 24 * 3600
 MAX_PENDING_CLOCK_SKEW_SECONDS = 3600
+# Canonical pending state dir (audit ee34709 S2): pending
+# identity is per anchoring pubkey in a location independent
+# of where the key file sits. SUPER_ZYEL_STATE_DIR overrides
+# (tests/demo point it at scratch so the real home is never
+# polluted); a blank override is an operator error, refused
+# rather than silently falling back to a different state dir
+# than the one intended.
+STATE_DIR_ENV = "SUPER_ZYEL_STATE_DIR"
+
+
+def _canonical_state_dir() -> Path:
+    override = os.environ.get(STATE_DIR_ENV)
+    if override is not None:
+        if not override.strip():
+            raise ValueError(
+                f"{STATE_DIR_ENV} is set but blank; refusing "
+                "to guess a pending state dir")
+        return Path(os.path.abspath(override))
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg and os.path.isabs(xdg):
+        return Path(xdg) / "super-zyel"
+    return Path.home() / ".local" / "state" / "super-zyel"
 # In-process publish serialisation per anchoring pubkey (audit
 # 269a036 N3): two providers/threads in one process cannot race
 # check+send for the same key. Cross-process serialisation uses
@@ -500,12 +554,21 @@ class SolanaAnchorProvider:
             raise ValueError(
                 "accept_no_reconciliation must be a bool")
         self._accept_no_reconciliation = accept_no_reconciliation
+        # S2: absolutize explicit pending paths at
+        # construction (abspath, no symlink resolution, so
+        # the symlink guards still see the spelled path) --
+        # a relative spelling must not split pending state
+        # across cwds.
         self._pending_state_dir = (
-            Path(pending_state_dir)
+            Path(os.path.abspath(pending_state_dir))
             if pending_state_dir is not None else None)
         self._pending_state_path = (
-            Path(pending_state_path)
+            Path(os.path.abspath(pending_state_path))
             if pending_state_path is not None else None)
+        # Lock handle of the publish critical section this
+        # instance is currently inside, if any (S3/S4 pending
+        # writes and pre-send validation consult it).
+        self._active_lock_handle = None
         self._pending_derivation = (
             "explicit-path" if pending_state_path is not None
             else None)
@@ -542,11 +605,20 @@ class SolanaAnchorProvider:
                 "can memo anything; an unpinned fetch proves "
                 "nothing.")
         self._pubkey = pinned
-        # M2: derive the pending path deterministically so
+        # M2/S2: derive the pending path deterministically so
         # every publisher for this key reconciles against the
         # same state by default. Explicit path wins, then an
-        # explicit state dir (file named by pubkey), then
-        # beside the key file the keypair was loaded from.
+        # explicit state dir (file named by pubkey), then --
+        # for a keypair that came from a key file -- the
+        # canonical per-pubkey state dir. The key file's
+        # LOCATION is deliberately not used: a copied, moved,
+        # hardlinked, or relative-spelled key file is the same
+        # key and must share one pending file (and its lock),
+        # never split state and double-pay labelled
+        # "persisted". Genesis is not known at construction
+        # (no network here), so the filename keys on pubkey
+        # and the genesis inside the file is validated on
+        # every load/merge.
         if self._pending_state_path is None \
                 and self._pending_state_dir is not None:
             self._pending_state_path = \
@@ -557,9 +629,12 @@ class SolanaAnchorProvider:
         if self._pending_state_path is None and keypair is not None:
             source = getattr(keypair, "source_path", None)
             if source is not None:
-                self._pending_state_path = Path(
-                    f"{source}.anchor-pending.json")
-                self._pending_derivation = "key-file"
+                self._pending_state_dir = _canonical_state_dir()
+                self._pending_state_path = \
+                    self._pending_state_dir / (
+                        "anchor-pending-"
+                        f"{self.anchoring_pubkey_b58}.json")
+                self._pending_derivation = "canonical-state-dir"
         self._transport = transport or (
             lambda url, payload: _default_transport(
                 url, payload, timeout))
@@ -841,7 +916,9 @@ class SolanaAnchorProvider:
             status = self._signature_status(signature)
             if status is not None:
                 if status.get("err") is not None:
-                    self._clear_pending(record["seq"])
+                    self._clear_pending(
+                        record["seq"],
+                        tx_signature=record["tx_signature"])
                     raise SolanaAnchorError(
                         f"anchor transaction {signature} failed "
                         f"on {self.cluster}: {status['err']!r}; "
@@ -852,7 +929,12 @@ class SolanaAnchorProvider:
                     record["slot"] = status.get("slot")
                     record["confirmation_status"] = \
                         status["confirmationStatus"]
-                    self._clear_pending(record["seq"])
+                    # S3: merge-clear only our own entry; on
+                    # lock loss nothing is written and the
+                    # entry stays for reconciliation.
+                    self._clear_pending(
+                        record["seq"],
+                        tx_signature=record["tx_signature"])
                     return record
             # Not confirmed (yet): expired blockhash validity
             # with no confirmation means it can no longer land
@@ -876,14 +958,20 @@ class SolanaAnchorProvider:
     @property
     def pending_derivation(self):
         """How the pending path was chosen: explicit-path,
-        state-dir, key-file, or None (no reconciliation)."""
+        state-dir, canonical-state-dir, or None (no
+        reconciliation)."""
         return self._pending_derivation
 
     @property
     def reconciliation_label(self) -> str:
-        return ("persisted" if self._pending_state_path
-                is not None
-                else "none-accepted-no-reconciliation")
+        if self._pending_state_path is not None:
+            return "persisted"
+        if self._accept_no_reconciliation:
+            return "none-accepted-no-reconciliation"
+        # No record is emitted in this shape (publish is
+        # refused); the label must not claim an acceptance
+        # that never happened.
+        return "none-not-accepted-publish-refused"
 
     def _require_reconciliation_shape(self) -> None:
         """M2: publish without persisted pending state is the
@@ -895,16 +983,21 @@ class SolanaAnchorProvider:
                 "publish refused: no pending-state path could "
                 "be derived (pass pending_state_path, "
                 "pending_state_dir, or a keypair loaded from a "
-                "key file), so a submitted-but-unconfirmed "
-                "anchor could not be reconciled by a new "
-                "process and a republish could pay a second "
-                "fee. Pass accept_no_reconciliation=True only "
-                "if that risk is explicitly accepted; it is "
-                "labelled in every publish record.")
-        if self._pending_state_dir is not None:
+                "key file for canonical per-pubkey state), so "
+                "a submitted-but-unconfirmed anchor could not "
+                "be reconciled by a new process and a "
+                "republish could pay a second fee. Pass "
+                "accept_no_reconciliation=True only if that "
+                "risk is explicitly accepted; it is labelled "
+                "in every publish record.")
+        if self._pending_state_dir is not None and \
+                self._pending_derivation in (
+                    "state-dir", "canonical-state-dir"):
             # Create the state dir on first publish (0700),
             # refusing symlinks; the pending guard then checks
-            # the parent again before every write.
+            # the parent again before every write. An explicit
+            # pending path wins over a state dir, so an unused
+            # (even symlinked) dir must not refuse publish.
             parent = self._pending_state_dir
             if parent.is_symlink():
                 raise SolanaAnchorError(
@@ -912,6 +1005,9 @@ class SolanaAnchorProvider:
                     "symlink")
             if not parent.exists():
                 parent.mkdir(parents=True, mode=0o700)
+                # mkdir mode honours umask; force 0700 on the
+                # leaf we just created.
+                os.chmod(parent, 0o700)
             if not parent.is_dir():
                 raise SolanaAnchorError(
                     "pending state dir is not a directory")
@@ -928,16 +1024,16 @@ class SolanaAnchorProvider:
                 "refusing pending anchor state through a symlink")
         return path
 
-    def _load_pending(self) -> None:
-        """Merge persisted pending submissions into memory.
-        Corrupted/mismatched state fails closed BEFORE any fee
-        (audit 269a036 N2): a pending file we cannot parse is
-        never treated as "nothing pending"."""
-        if self._pending_state_path is None:
-            return
+    def _read_pending_entries(self):
+        """(raw_bytes_or_None, {seq: entry}) from disk, shape-
+        validated fail-closed. Corrupted/mismatched state is
+        never treated as "nothing pending" (audit 269a036
+        N2). Age/height tamper bounds live in _load_pending;
+        merge-writes re-read through here so they preserve
+        entries another holder persisted meanwhile (S3)."""
         path = self._pending_guard_path()
         if not path.exists():
-            return
+            return None, {}
         try:
             raw = path.read_bytes()
         except OSError as exc:
@@ -966,6 +1062,7 @@ class SolanaAnchorProvider:
                 "pending anchor state shape/pubkey mismatch; "
                 "refusing to publish over it")
         legacy = state["format"] == PENDING_FORMAT_V1
+        entries = {}
         for seq_text, entry in state["entries"].items():
             expected_keys = {
                 "seq", "checkpoint_hash", "signer_fingerprint",
@@ -1025,10 +1122,49 @@ class SolanaAnchorProvider:
                     "pending anchor state is for a different "
                     "cluster genesis; refusing to publish over "
                     "it")
+            entries[entry["seq"]] = dict(entry)
+        return raw, entries
+
+    def _pending_entry_to_record(self, entry: dict) -> dict:
+        return {
+            **entry, "slot": None, "block_time": None,
+            "cluster_source": self._cluster_source,
+            "anchor_format": ANCHOR_FORMAT,
+            "cluster_binding": "genesis-bound",
+            "status": "submitted-unconfirmed",
+            "confirmation_status": None,
+            "already_anchored": False}
+
+    def _pending_record_to_entry(self, seq: int,
+                                 record: dict) -> dict:
+        return {
+            "seq": seq,
+            "checkpoint_hash": record["checkpoint_hash"],
+            "signer_fingerprint":
+                record["signer_fingerprint"],
+            "tx_signature": record["tx_signature"],
+            "last_valid_block_height":
+                record["last_valid_block_height"],
+            "submitted_at": record.get(
+                "submitted_at", time.time()),
+            "cluster": record["cluster"],
+            "genesis_hash": record["genesis_hash"],
+            "anchoring_pubkey": self.anchoring_pubkey_b58}
+
+    def _load_pending(self) -> None:
+        """Load persisted pending submissions into memory.
+        Disk is authoritative when a pending path is
+        configured (S3): stale in-memory entries absent on
+        disk must not resurrect. Tamper bounds fail closed
+        BEFORE any fee."""
+        if self._pending_state_path is None:
+            return
+        _raw, entries = self._read_pending_entries()
+        for entry in entries.values():
             # LOW bounds: tampered far-future validity or
             # submitted_at must not park publish in
             # submitted-unconfirmed forever.
-            if not legacy:
+            if "submitted_at" in entry:
                 age = time.time() - entry["submitted_at"]
                 if age < -MAX_PENDING_CLOCK_SKEW_SECONDS:
                     raise SolanaAnchorError(
@@ -1050,68 +1186,192 @@ class SolanaAnchorProvider:
                     "last_valid_block_height is implausibly far "
                     "in the future; refusing to publish over "
                     "tampered pending state")
-            self._pending[entry["seq"]] = {
-                **entry, "slot": None, "block_time": None,
-                "cluster_source": self._cluster_source,
-                "anchor_format": ANCHOR_FORMAT,
-                "cluster_binding": "genesis-bound",
-                "status": "submitted-unconfirmed",
-                "confirmation_status": None,
-                "already_anchored": False}
+        self._pending = {
+            seq: self._pending_entry_to_record(entry)
+            for seq, entry in entries.items()}
 
-    def _save_pending(self) -> None:
-        """Atomically persist pending submissions (0600)."""
+    @staticmethod
+    def _pending_predicate_matches(entry: dict,
+                                   predicate: dict) -> bool:
+        # An empty predicate identifies nothing and removes
+        # nothing: cleanup only ever removes an entry matched
+        # by tx signature and/or checkpoint hash (S3).
+        return bool(predicate) and all(
+            entry.get(key) == value
+            for key, value in predicate.items())
+
+    def _persist_pending(self, *, upserts=None, removals=None,
+                         require_lock: bool = False) -> bool:
+        """Merge-write pending state (audit ee34709 S3).
+
+        Re-reads on-disk entries and merges: removals apply
+        only to entries matching their predicate (own tx
+        signature / checkpoint hash), upserts refuse over a
+        different on-disk entry for the seq, and every other
+        on-disk entry is preserved verbatim. Never rewrites
+        the file from stale in-memory state. When this
+        instance is inside a publish critical section whose
+        lock ownership is lost, it does not write at all --
+        an aborting holder must not clobber the current
+        holder's entries; with ``require_lock`` (pre-send
+        persist) that loss raises instead, aborting before
+        any fee. A compare-and-retry loop re-reads the file
+        just before the atomic replace and re-merges if it
+        changed under us. Returns False only when a
+        non-required write was skipped on lock loss (the
+        entry stays for later reconciliation, fail-closed).
+        """
+        upserts = upserts or {}
+        removals = removals or {}
         if self._pending_state_path is None:
-            return
-        path = self._pending_guard_path()
-        entries = {}
-        for seq, record in sorted(self._pending.items()):
-            entries[str(seq)] = {
-                "seq": seq,
-                "checkpoint_hash": record["checkpoint_hash"],
-                "signer_fingerprint":
-                    record["signer_fingerprint"],
-                "tx_signature": record["tx_signature"],
-                "last_valid_block_height":
-                    record["last_valid_block_height"],
-                "submitted_at": record.get(
-                    "submitted_at", time.time()),
-                "cluster": record["cluster"],
-                "genesis_hash": record["genesis_hash"],
-                "anchoring_pubkey":
-                    self.anchoring_pubkey_b58}
-        state = {"format": PENDING_FORMAT,
-                 "anchoring_pubkey": self.anchoring_pubkey_b58,
-                 "entries": entries}
-        data = canonical(state).encode("utf-8")
-        import tempfile
-        fd, tmp = tempfile.mkstemp(
-            dir=str(path.parent), prefix=".anchor-pending-",
-            suffix=".tmp")
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            os.chmod(path, 0o600)
-        except OSError as exc:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            # Explicit no-reconciliation shape: memory only.
+            for seq, predicate in removals.items():
+                current = self._pending.get(seq)
+                if current is not None and \
+                        self._pending_predicate_matches(
+                            current, predicate):
+                    del self._pending[seq]
+            for seq, record in upserts.items():
+                current = self._pending.get(seq)
+                if current is not None and (
+                        current["tx_signature"]
+                        != record["tx_signature"]
+                        or current["checkpoint_hash"]
+                        != record["checkpoint_hash"]):
+                    raise SolanaAnchorError(
+                        f"conflicting pending entry for seq "
+                        f"{seq} (tx {current['tx_signature']}); "
+                        "refusing to publish over it")
+                self._pending[seq] = dict(record)
+            return True
+        handle = self._active_lock_handle
+        if require_lock and handle is None:
             raise SolanaAnchorError(
-                f"pending anchor state unwritable: {exc}; "
-                "refusing to send without a persisted pending "
-                "record") from None
+                "pending persist requires the publish lock; "
+                "refusing to write pending state outside the "
+                "critical section")
+        if handle is not None and \
+                not self._lock_ownership_valid(handle):
+            if require_lock:
+                raise SolanaAnchorError(
+                    "publish lock ownership lost before "
+                    "pending persist; aborting before any fee "
+                    "instead of racing the current lock holder")
+            return False
+        path = self._pending_guard_path()
+        import tempfile
+        for _attempt in range(3):
+            raw, disk = self._read_pending_entries()
+            # Normalize legacy entries (submitted_at filled)
+            # so a preserved entry stays valid in v2 shape.
+            merged = {
+                seq: self._pending_record_to_entry(
+                    seq, self._pending_entry_to_record(entry))
+                for seq, entry in disk.items()}
+            for seq, predicate in removals.items():
+                current = merged.get(seq)
+                if current is not None and \
+                        self._pending_predicate_matches(
+                            current, predicate):
+                    del merged[seq]
+            for seq, record in upserts.items():
+                entry = self._pending_record_to_entry(seq, record)
+                current = merged.get(seq)
+                if current is not None and current != entry:
+                    raise SolanaAnchorError(
+                        f"conflicting submitted-unconfirmed "
+                        f"pending entry for seq {seq} on disk "
+                        f"(tx {current['tx_signature']}, hash "
+                        f"{current['checkpoint_hash']}); "
+                        "refusing to publish/send over it -- "
+                        "reconcile the pending anchor first")
+                merged[seq] = entry
+            state = {"format": PENDING_FORMAT,
+                     "anchoring_pubkey":
+                         self.anchoring_pubkey_b58,
+                     "entries": {
+                         str(seq): merged[seq]
+                         for seq in sorted(merged)}}
+            data = canonical(state).encode("utf-8")
+            fd, tmp = tempfile.mkstemp(
+                dir=str(path.parent),
+                prefix=".anchor-pending-", suffix=".tmp")
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if handle is not None and \
+                        not self._lock_ownership_valid(handle):
+                    # Lost the lock mid-write: do not replace.
+                    os.unlink(tmp)
+                    if require_lock:
+                        raise SolanaAnchorError(
+                            "publish lock ownership lost "
+                            "during pending persist; aborting "
+                            "before any fee")
+                    return False
+                try:
+                    current_raw = path.read_bytes() \
+                        if path.exists() else None
+                except OSError:
+                    current_raw = object()  # force re-merge
+                if current_raw != raw:
+                    # Changed under us: re-read and re-merge
+                    # rather than clobbering the new state.
+                    os.unlink(tmp)
+                    continue
+                os.replace(tmp, path)
+                os.chmod(path, 0o600)
+            except SolanaAnchorError:
+                raise
+            except OSError as exc:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise SolanaAnchorError(
+                    f"pending anchor state unwritable: {exc}; "
+                    "refusing to send without a persisted "
+                    "pending record") from None
+            self._pending = {
+                seq: self._pending_entry_to_record(entry)
+                for seq, entry in merged.items()}
+            for seq, record in upserts.items():
+                self._pending[seq] = dict(record)
+            return True
+        raise SolanaAnchorError(
+            "pending anchor state kept changing under merge; "
+            "refusing to publish over concurrently-written "
+            "pending state")
 
-    def _clear_pending(self, seq: int) -> None:
-        if self._pending.pop(seq, None) is not None:
-            self._save_pending()
+    def _clear_pending(self, seq: int, *,
+                       tx_signature: str | None = None,
+                       checkpoint_hash: str | None = None,
+                       ) -> bool:
+        """Remove only our own pending entry for ``seq``
+        (matched by tx signature and/or checkpoint hash;
+        defaults to the in-memory entry's signature). An
+        entry another holder wrote is preserved, and on lock
+        loss nothing is written at all (S3)."""
+        predicate = {}
+        if tx_signature is not None:
+            predicate["tx_signature"] = tx_signature
+        if checkpoint_hash is not None:
+            predicate["checkpoint_hash"] = checkpoint_hash
+        if not predicate:
+            current = self._pending.get(seq)
+            if current is None:
+                return False
+            predicate = {
+                "tx_signature": current["tx_signature"]}
+        return self._persist_pending(
+            removals={seq: predicate})
 
-    # -- cross-process publish lock (N3/M3): ownership token,
-    # heartbeat, rename-and-check steal, token-checked release.
+    # -- cross-process publish lock (N3/M3, ee34709 S4):
+    # ownership token, fd heartbeat, rename-and-check steal
+    # and release, token+freshness validation before send.
     def _lock_path(self) -> Path:
         state_path = self._pending_guard_path()
         return state_path.with_name(state_path.name + ".lock")
@@ -1120,12 +1380,17 @@ class SolanaAnchorProvider:
     def _read_lock(lock_path: Path):
         """(token_or_None, heartbeat_mtime) for a lockfile.
         Legacy/plain content has no token; its mtime is the
-        only heartbeat. Unreadable/missing -> (None, None)."""
+        only heartbeat. Unreadable/missing -> (None, None).
+        Reads are size-capped: a huge planted lockfile must
+        not be a memory lever for every waiter/heartbeat."""
         try:
-            raw = lock_path.read_bytes()
+            with open(lock_path, "rb") as fh:
+                raw = fh.read(65537)
             mtime = lock_path.stat().st_mtime
         except OSError:
             return None, None
+        if len(raw) > 65536:
+            return None, mtime
         token = None
         try:
             parsed = strict_json(raw)
@@ -1138,17 +1403,24 @@ class SolanaAnchorProvider:
 
     def _acquire_file_lock(self):
         """Cross-process publish lock beside the pending state
-        (audits 269a036 N3, a3d4844 M3). The lockfile carries
-        a random ownership token, pid, anchoring pubkey, and
-        acquisition time; a heartbeat thread refreshes its
-        mtime while held so a live holder never goes stale.
-        Stealing a stale lock is rename-and-check: the stale
-        file is atomically renamed aside and re-examined; if
-        it turned out fresh (heartbeat raced us) it is
-        restored and we keep waiting. Returns a lock handle
-        dict, or None when no pending path is configured
-        (explicit no-reconciliation shape; in-process lock
-        still applies)."""
+        (audits 269a036 N3, a3d4844 M3, ee34709 S4). The
+        lockfile carries a random ownership token, pid,
+        anchoring pubkey, and acquisition time; a heartbeat
+        thread refreshes the held inode's mtime via its open
+        fd while held so a live holder never goes stale (and
+        a stale holder's heartbeat can never refresh a
+        successor's lock at the path). Stealing a stale lock
+        is rename-and-check: the stale file is atomically
+        renamed aside and re-examined; if it turned out fresh
+        (heartbeat raced us) it is restored and we keep
+        waiting. Returns a lock handle dict, or None when no
+        pending path is configured (explicit
+        no-reconciliation shape; in-process lock still
+        applies). ``lock_stale_seconds=0`` disables heartbeat
+        and freshness checks: the lock is instantly stealable
+        and only the pending-conflict refusal protects the
+        send path -- a documented footgun, not a safe shape.
+        """
         if self._pending_state_path is None:
             return None
         lock_path = self._lock_path()
@@ -1188,13 +1460,23 @@ class SolanaAnchorProvider:
                     if cage is not None and cage <= \
                             self._lock_stale_seconds:
                         # It was alive after all: restore it
-                        # (link back if the slot is free) and
-                        # keep waiting; never break a live
-                        # holder's exclusion silently.
-                        try:
-                            os.link(claim, lock_path)
-                        except OSError:
-                            pass
+                        # and keep waiting; never break a live
+                        # holder's exclusion silently. If a
+                        # third party grabbed the free slot
+                        # before link-back, the original
+                        # holder's lock is gone and it fails
+                        # closed at validation (exclusion/
+                        # availability break, not double-pay:
+                        # the pending entry still refuses a
+                        # conflicting publish).
+                        for _retry in range(5):
+                            try:
+                                os.link(claim, lock_path)
+                                break
+                            except FileExistsError:
+                                time.sleep(0.01)
+                            except OSError:
+                                break
                         try:
                             claim.unlink()
                         except OSError:
@@ -1216,13 +1498,23 @@ class SolanaAnchorProvider:
             except OSError as exc:
                 raise SolanaAnchorError(
                     f"publish lock unavailable: {exc}") from None
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(content)
-                fh.flush()
-                os.fsync(fh.fileno())
+            try:
+                os.write(fd, content)
+                os.fsync(fd)
+            except OSError as exc:
+                os.close(fd)
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                raise SolanaAnchorError(
+                    f"publish lock unavailable: {exc}") from None
+            # Keep fd open for the heartbeat: utime(fd)
+            # refreshes OUR inode even if the path now names
+            # a successor's lock (S4 check-then-act closure).
             handle = {"path": lock_path, "token": token,
                       "lost": False, "stop": threading.Event(),
-                      "thread": None}
+                      "thread": None, "fd": fd}
             if self._lock_stale_seconds > 0:
                 interval = max(
                     0.01, min(5.0,
@@ -1235,49 +1527,119 @@ class SolanaAnchorProvider:
             return handle
 
     def _lock_heartbeat(self, handle, interval: float) -> None:
-        """Refresh lock mtime while we still own it; mark the
-        handle lost the moment ownership is gone."""
+        """Refresh our lock inode's mtime while we still own
+        the path; mark the handle lost when a different token
+        owns it. A momentarily missing path (a releaser's or
+        stealer's rename-and-check window) is not loss: skip
+        the tick, validation decides. Refresh goes through
+        the open fd, so a pause between the token read and
+        the utime can only refresh our own (possibly already
+        displaced) inode, never a successor's lock."""
         while not handle["stop"].wait(interval):
             token, _mtime = self._read_lock(handle["path"])
+            if token is None:
+                continue
             if token != handle["token"]:
                 handle["lost"] = True
                 return
             try:
-                os.utime(handle["path"], None)
+                os.utime(handle["fd"], None)
             except OSError:
                 handle["lost"] = True
                 return
 
+    def _lock_ownership_valid(self, handle) -> bool:
+        """Token still ours at the path and not marked lost.
+        Freshness is separate (_validate_lock_ownership):
+        pending merge-writes consult this; the pre-send path
+        additionally requires a fresh heartbeat mtime."""
+        if handle is None:
+            return True
+        if handle.get("lost"):
+            return False
+        token, _mtime = self._read_lock(handle["path"])
+        return token == handle["token"]
+
     def _validate_lock_ownership(self, handle) -> None:
         """Re-validate immediately before sendTransaction
-        (M3): a holder whose lock was stolen/lost aborts
-        before paying instead of racing the new holder."""
+        (M3/S4): ownership token AND lock-mtime freshness.
+        A holder whose lock was stolen, or whose heartbeat
+        went stale (process paused past the stale bound, so
+        the lock is stealable even if not yet stolen), aborts
+        before paying instead of racing the next holder. A
+        future mtime (clock skew) counts as fresh while the
+        token is ours. Irreducible: a pause between this
+        final validation and the RPC send itself cannot be
+        closed by a file lock; the pre-written pending entry
+        (stealer refuses over it) and the post-send poison
+        re-check are the mitigations, documented in the
+        module docstring."""
         if handle is None:
             return
-        token, _mtime = self._read_lock(handle["path"])
+        token, mtime = self._read_lock(handle["path"])
         if handle.get("lost") or token != handle["token"]:
             raise SolanaAnchorError(
                 "publish lock ownership lost before send "
                 "(stolen or released by another process); "
                 "aborting before any fee instead of racing "
                 "the current lock holder")
+        if self._lock_stale_seconds > 0 and mtime is not None:
+            age = time.time() - mtime
+            if age > self._lock_stale_seconds:
+                raise SolanaAnchorError(
+                    "publish lock heartbeat stale before send "
+                    f"(lock mtime age {age:.1f}s exceeds "
+                    f"lock_stale_seconds="
+                    f"{self._lock_stale_seconds}); the lock is "
+                    "stealable, aborting before any fee "
+                    "instead of racing the next holder")
 
     @staticmethod
     def _release_file_lock(handle) -> None:
-        """Release only a lock we still own (M3): if the
-        token no longer matches, the file is another holder's
-        lock and must not be deleted."""
+        """Release only a lock we still own, rename-and-check
+        (M3/S4): atomically rename the lockfile aside, verify
+        the token on the renamed file, and only then unlink
+        it. If the renamed file is a successor's lock (we
+        were displaced during a pause), restore it by
+        link-back instead of deleting it; if a third party
+        already holds the slot, the displaced holder fails
+        closed at its own validation. Never check-then-unlink
+        on the live path."""
         if handle is None:
             return
         handle["stop"].set()
         thread = handle.get("thread")
         if thread is not None:
             thread.join(timeout=2)
-        token, _mtime = SolanaAnchorProvider._read_lock(
-            handle["path"])
-        if token == handle["token"]:
+        claim = handle["path"].with_name(
+            handle["path"].name
+            + f".release-{handle['token']}")
+        try:
+            os.rename(handle["path"], claim)
+        except OSError:
+            claim = None  # already gone; nothing of ours
+        if claim is not None:
+            token, _mtime = SolanaAnchorProvider._read_lock(
+                claim)
+            if token != handle["token"]:
+                # A successor's lock: put it back.
+                for _retry in range(5):
+                    try:
+                        os.link(claim, handle["path"])
+                        break
+                    except FileExistsError:
+                        time.sleep(0.01)
+                    except OSError:
+                        break
             try:
-                handle["path"].unlink()
+                claim.unlink()
+            except OSError:
+                pass
+        fd = handle.get("fd")
+        if fd is not None:
+            handle["fd"] = None
+            try:
+                os.close(fd)
             except OSError:
                 pass
 
@@ -1312,11 +1674,38 @@ class SolanaAnchorProvider:
         # check and both anchor.
         with _publish_lock(self.anchoring_pubkey_b58):
             lock_handle = self._acquire_file_lock()
+            self._active_lock_handle = lock_handle
             try:
                 return self._publish_record_locked(
                     checkpoint, lock_handle)
             finally:
+                self._active_lock_handle = None
                 self._release_file_lock(lock_handle)
+
+    def _assert_pending_entry_ours(self, seq: int,
+                                   tx_signature: str,
+                                   checkpoint_hash: str) -> None:
+        """Pre-send pending re-check (S4): the entry we
+        persisted before send must still be the on-disk entry
+        for this seq. If it is gone or replaced, another
+        holder took over (or state was cleared) during our
+        pause -- abort before paying. Symmetrically, a
+        stealer publishing a conflicting hash loads this
+        entry first and refuses over it, which is what makes
+        the pre-written pending entry close most of the
+        pause-after-validate window."""
+        if self._pending_state_path is None:
+            return
+        _raw, disk = self._read_pending_entries()
+        entry = disk.get(seq)
+        if entry is None or \
+                entry["tx_signature"] != tx_signature or \
+                entry["checkpoint_hash"] != checkpoint_hash:
+            raise SolanaAnchorError(
+                f"pending entry for seq {seq} changed before "
+                "send (missing or replaced by another "
+                "holder); aborting before any fee instead of "
+                "racing a conflicting publish")
 
     def _publish_record_locked(self, checkpoint: dict,
                                lock_handle=None) -> dict:
@@ -1338,7 +1727,12 @@ class SolanaAnchorProvider:
                     f"{existing['checkpoint_hash']} (tx "
                     f"{existing['tx_signature']}); refusing to "
                     "publish a second, different anchor")
-            self._clear_pending(payload["seq"])
+            # Clear only a pending entry for this same
+            # anchored hash; a conflicting entry is not ours
+            # to erase (S3).
+            self._clear_pending(
+                payload["seq"],
+                checkpoint_hash=payload["checkpoint_hash"])
             return {**existing, "already_anchored": True,
                     "reconciliation":
                     self.reconciliation_label}
@@ -1355,7 +1749,9 @@ class SolanaAnchorProvider:
                     "publish a different anchor over it")
             reconciled = self._confirm(dict(pending))
             if reconciled["status"] == "anchored":
-                self._clear_pending(payload["seq"])
+                self._clear_pending(
+                    payload["seq"],
+                    tx_signature=pending["tx_signature"])
                 return {**reconciled, "already_anchored": True,
                         "reconciliation":
                         self.reconciliation_label}
@@ -1365,7 +1761,9 @@ class SolanaAnchorProvider:
                         "reconciliation":
                         self.reconciliation_label}
             # Provably expired: clear and resubmit exactly once.
-            self._clear_pending(payload["seq"])
+            self._clear_pending(
+                payload["seq"],
+                tx_signature=pending["tx_signature"])
         if self.keypair is None:
             raise SolanaAnchorError(
                 "publish requires the anchoring keypair; this "
@@ -1400,21 +1798,38 @@ class SolanaAnchorProvider:
                   "already_anchored": False,
                   "submitted_at": time.time(),
                   "reconciliation": self.reconciliation_label}
-        # Persist BEFORE sending (N2): even a crash or an
+        # Persist BEFORE sending (N2/S4): even a crash or an
         # ambiguous send failure leaves a reconcilable pending
-        # record instead of an invitation to pay again. The
-        # tx signature is deterministic from our signed tx.
-        self._pending[payload["seq"]] = dict(record)
-        self._save_pending()
+        # record instead of an invitation to pay again, and a
+        # stealer acquiring the lock during a pause sees this
+        # conflicting entry and refuses. The tx signature is
+        # deterministic from our signed tx. Merge-write under
+        # a still-valid lock; a conflicting on-disk entry or
+        # lock loss aborts here, before any fee (S3).
+        self._persist_pending(
+            upserts={payload["seq"]: record},
+            require_lock=lock_handle is not None)
         try:
+            # As late as possible before send: ownership
+            # token + heartbeat freshness, then the pending
+            # entry still ours on disk, then ownership again.
+            # Irreducible window between this final validation
+            # and the RPC send is documented in the module
+            # docstring; pending-conflict refusal by any
+            # stealer + post-send poison detection mitigate it.
+            self._validate_lock_ownership(lock_handle)
+            self._assert_pending_entry_ours(
+                payload["seq"], expected_sig,
+                payload["checkpoint_hash"])
             self._validate_lock_ownership(lock_handle)
         except SolanaAnchorError:
-            # Nothing was sent: drop our own pending entry so
-            # it cannot park a later publish, then abort.
-            own = self._pending.get(payload["seq"])
-            if own is not None and own.get("tx_signature") \
-                    == expected_sig:
-                self._clear_pending(payload["seq"])
+            # Nothing was sent. Clear only our own entry, and
+            # only if the lock is still ours -- on lock loss
+            # _clear_pending writes nothing, leaving the entry
+            # for the current holder to reconcile/refuse over
+            # instead of clobbering its state (S3).
+            self._clear_pending(
+                payload["seq"], tx_signature=expected_sig)
             raise
         result = self._rpc("sendTransaction", [
             base64.b64encode(tx).decode("ascii"),
@@ -1437,11 +1852,19 @@ class SolanaAnchorProvider:
                 "refusing to report it as our anchor")
         confirmed = self._confirm(record)
         if confirmed["status"] == "anchored":
-            self._clear_pending(payload["seq"])
-            # Post-send conflict re-check (N3): if a racer
-            # outside our locks anchored a different hash for
-            # this seq, surface the poisoned seq now instead
-            # of reporting anchored.
+            self._clear_pending(
+                payload["seq"], tx_signature=expected_sig)
+            # Post-send re-check (N3/S4): lock ownership and
+            # on-chain conflict, before reporting anchored.
+            # If a racer outside our locks anchored a
+            # different hash for this seq, surface the
+            # poisoned seq now; if the lock was lost during
+            # send/confirm, a conflicting publish may be in
+            # flight even if not yet visible -- do not report
+            # anchored, a republish reconciles the confirmed
+            # anchor once the seq is settled.
+            lock_lost = lock_handle is not None and not \
+                self._lock_ownership_valid(lock_handle)
             try:
                 visible = self.fetch_record(payload["seq"])
             except SolanaAnchorError as exc:
@@ -1462,6 +1885,14 @@ class SolanaAnchorProvider:
                     f"({visible['checkpoint_hash']} tx "
                     f"{visible['tx_signature']}); seq is "
                     "poisoned, not reporting anchored")
+            if lock_lost:
+                raise SolanaAnchorError(
+                    f"anchor for seq {payload['seq']} confirmed "
+                    f"(tx {expected_sig}) but publish lock "
+                    "ownership was lost during send/confirm; "
+                    "not reporting anchored until a republish "
+                    "reconciles the seq (a conflicting publish "
+                    "may be in flight)")
         return confirmed
 
     def fetch(self, seq: int) -> str | None:

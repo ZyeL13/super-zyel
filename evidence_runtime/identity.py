@@ -265,9 +265,12 @@ class KeyPair:
     artifacts, or logs; save_private() writes it mode 0600."""
     _seed: bytes
     # Where the key was loaded from / saved to, when known.
-    # Lets consumers (e.g. Solana anchoring pending state)
-    # derive sibling state paths deterministically. Never
-    # part of equality/repr; the seed still never leaks.
+    # Always absolutized (audit ee34709 S2): a relative
+    # spelling must not change meaning with the process cwd.
+    # Never part of equality/repr; the seed still never leaks.
+    # Note: consumers must NOT derive per-key state from this
+    # location -- a copied key file is the same key at a second
+    # location (see solana_anchor canonical pending state).
     source_path: Path | None = field(
         default=None, repr=False, compare=False)
 
@@ -276,6 +279,12 @@ class KeyPair:
                 or len(self._seed) != 32:
             raise ValueError("private seed must be 32 bytes")
         self._seed = bytes(self._seed)
+        if self.source_path is not None:
+            if not isinstance(self.source_path, (str, Path)):
+                raise ValueError(
+                    "source_path must be str/Path or None")
+            self.source_path = Path(
+                os.path.abspath(self.source_path))
 
     def __repr__(self) -> str:  # never leak the seed
         return f"KeyPair(fingerprint={self.fingerprint[:16]}...)"
@@ -307,7 +316,11 @@ class KeyPair:
         purpose, by the operator."""
         if not isinstance(path, (str, Path)):
             raise ValueError("key path must be str/Path")
-        path = Path(path)
+        # Absolutize at save (S2): source_path/return value
+        # must not depend on the caller's cwd afterwards.
+        # abspath does not resolve symlinks, so the symlink
+        # refusals below still see the spelled path.
+        path = Path(os.path.abspath(path))
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError(f"refusing symlinked key path: {path}")
         if path.exists():
@@ -337,7 +350,7 @@ class KeyPair:
     def load_private(cls, path: str | Path) -> "KeyPair":
         if not isinstance(path, (str, Path)):
             raise ValueError("key path must be str/Path")
-        path = Path(path)
+        path = Path(os.path.abspath(path))
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError(f"refusing symlinked key path: {path}")
         if not path.is_file():

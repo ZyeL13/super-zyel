@@ -992,7 +992,10 @@ def _warn(name, detail):
 # recognised SolanaAnchorProvider fetch can establish here: it
 # identifies the cluster from the endpoint genesis hash, finds
 # the transaction in the pinned key's history, and re-verifies
-# the anchoring key's signature locally. Record-carried evidence
+# the anchoring key's signature locally. Recognition is identity
+# against the real class object, never module/qualname strings
+# (audit ee34709 S1), and even a recognised record must carry
+# evidence this verifier re-verifies before anchored credit. Record-carried evidence
 # (signed message + signature + memo) re-checked by THIS
 # verifier proves only that the anchoring key once signed the
 # memo -- not that the transaction landed, confirmed, or belongs
@@ -1029,12 +1032,22 @@ def _b58decode(text):
 
 
 def _recognised_solana_provider(provider) -> bool:
-    """Exact-type recognition without importing solana_anchor
-    (which imports this module). A subclass or duck object is
-    NOT recognised; it must carry verifiable evidence instead."""
-    cls = type(provider)
-    return cls.__module__ == "evidence_runtime.solana_anchor" \
-        and cls.__qualname__ == "SolanaAnchorProvider"
+    """Exact-type recognition by identity against the real
+    SolanaAnchorProvider class object (audit ee34709 S1).
+    The import is lazy because solana_anchor imports this
+    module; by call time both are loaded. String equality on
+    ``__module__``/``__qualname__`` is NOT recognition: those
+    are mutable attributes any duck object (or a metaclass
+    spoofing them) can claim, which previously let a fabricated
+    record earn anchored PASS with no signature or evidence.
+    A subclass, spoofed-name, or metaclass-spoofed provider is
+    NOT recognised; it falls to the evidence path, where
+    evidence proves a signed memo only."""
+    try:
+        from .solana_anchor import SolanaAnchorProvider
+    except Exception:
+        return False
+    return type(provider) is SolanaAnchorProvider
 
 
 def _anchor_evidence_payload(record, cp, signer_fp,
@@ -1649,8 +1662,14 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                     "checkpoint:onchain_anchor", False,
                     f"anchor lookup failed closed: "
                     f"{type(exc).__name__}: {exc}"))
+            # S1: evidence is re-verified for recognised
+            # providers too. A genuine recognised fetch always
+            # carries evidence (signed message + memo); a
+            # recognised-type record without verifiable
+            # evidence is not a genuine fetch result and earns
+            # no anchored credit below.
             evidence_payload = None
-            if isinstance(record, dict) and not recognised:
+            if isinstance(record, dict):
                 evidence_payload = _anchor_evidence_payload(
                     record, cp, signer_fp,
                     expected_anchoring_pubkey)
@@ -1773,6 +1792,28 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                             != "genesis-hash" \
                             and expected_genesis is None:
                         cluster_ok = False
+                # S1: anchored credit additionally requires
+                # record-carried evidence re-verified by THIS
+                # verifier (anchoring-key signature over the
+                # message, memo inside it, seq/hash/signer
+                # binding), and the memo's own genesis binding
+                # must agree with the provider-identified
+                # genesis (v2) or be the labelled legacy v1
+                # shape. Inclusion/slot still come from the
+                # recognised fetch; evidence stops a fabricated
+                # record (e.g. a monkeypatched fetch_record on a
+                # real instance) from inventing an anchor
+                # without the anchoring key's signature.
+                memo_genesis = evidence_payload.get(
+                    "genesis_hash") \
+                    if evidence_payload is not None else None
+                binding = record.get("cluster_binding")
+                evidence_ok = evidence_payload is not None and (
+                    (binding == "genesis-bound"
+                     and memo_genesis is not None
+                     and memo_genesis == provider_genesis)
+                    or (binding == "legacy-unbound"
+                        and memo_genesis is None))
                 record_ok = isinstance(record, dict) \
                     and record.get("seq") == cp["seq"] \
                     and record.get("checkpoint_hash") == cp["hash"] \
@@ -1780,12 +1821,11 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                     and record.get("anchoring_pubkey") \
                     == expected_anchoring_pubkey \
                     and record.get("status") == "anchored" \
-                    and record.get("cluster_binding") in (
+                    and binding in (
                         "genesis-bound", "legacy-unbound") \
-                    and genesis_ok and cluster_ok
+                    and genesis_ok and cluster_ok and evidence_ok
                 anchor_ok = bool(record_ok)
                 if record_ok:
-                    binding = record.get("cluster_binding")
                     anchor_detail = (
                         "on-chain anchor matches checkpoint hash "
                         f"for seq {cp['seq']} (cluster "
@@ -1799,18 +1839,23 @@ def _verify_bundle(bundle, *, expected_fingerprint,
                            "endpoint genesis hash"
                            if binding == "legacy-unbound" else
                            f", cluster binding {binding}")
-                        + "); existence by that slot proven, "
-                          "record truth not proven")
+                        + "); anchoring-key signature/memo "
+                          "re-verified locally, inclusion and "
+                          "slot per the recognised provider "
+                          "fetch of RPC history; record truth "
+                          "not proven")
                 checks.append(_check(
                     "checkpoint:onchain_anchor", anchor_ok,
                     anchor_detail or
                     "anchor does not match this checkpoint or "
                     "the verifier-expected genesis/cluster "
                     "(seq/hash/signer/pubkey/explicit-anchored-"
-                    "status/cluster-binding/genesis/cluster "
-                    "mismatch); a replaced checkpoint or a "
-                    "wrong-cluster anchor is exactly what the "
-                    "anchor check exists to catch"))
+                    "status/cluster-binding/genesis/cluster/"
+                    "re-verified-evidence mismatch; a genuine "
+                    "recognised fetch always carries evidence); "
+                    "a replaced checkpoint or a wrong-cluster "
+                    "anchor is exactly what the anchor check "
+                    "exists to catch"))
     failed = any(c["status"] == "fail" for c in checks)
     anchored = bool(
         signed and signature_ok and not failed and (

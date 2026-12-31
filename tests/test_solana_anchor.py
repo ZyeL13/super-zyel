@@ -1373,19 +1373,27 @@ def test_m2_publish_without_pending_path_refused_by_default(
 
 
 def test_m2_pending_path_derived_from_key_file_and_state_dir(
-        chain, anchor_key, checkpoint, tmp_path):
+        chain, anchor_key, checkpoint, tmp_path, monkeypatch):
+    # S2 (ee34709): key-file derivation is canonical
+    # per-pubkey state, NOT beside the key file -- a copied
+    # key must share pending state. Env points it at scratch.
     cp, _, signer = checkpoint
+    canonical_dir = tmp_path / "canonical-state"
+    monkeypatch.setenv(
+        "SUPER_ZYEL_STATE_DIR", str(canonical_dir))
     key_path = tmp_path / "anchor-key.txt"
     anchor_key.save_private(key_path)
     loaded = KeyPair.load_private(key_path)
     chain.fund(b58encode(loaded.public_key))
     by_key = SolanaAnchorProvider(
         loaded, transport=chain, sleep=lambda _s: None)
-    assert by_key.pending_derivation == "key-file"
-    assert by_key.pending_state_path == Path(
-        f"{key_path}.anchor-pending.json")
+    assert by_key.pending_derivation == "canonical-state-dir"
+    assert by_key.pending_state_path == canonical_dir / (
+        "anchor-pending-"
+        f"{by_key.anchoring_pubkey_b58}.json")
     assert by_key.publish_record(cp)["reconciliation"] == \
         "persisted"
+    assert oct(canonical_dir.stat().st_mode)[-3:] == "700"
     # State dir: deterministic per-pubkey file, created 0700,
     # same path for a second provider (shared reconciliation).
     state_dir = tmp_path / "state"
@@ -1487,8 +1495,11 @@ def test_m3_heartbeat_keeps_live_lock_from_stale(
 def test_m3_publish_aborts_before_fee_when_lock_lost(
         chain, anchor_key, checkpoint, tmp_path):
     # Barrier-style: lock stolen mid-publish (after conflict
-    # check, before send) -> abort, no fee, own pending entry
-    # cleaned so a later publish is not parked.
+    # check, before send) -> abort, no fee. S3: the aborting
+    # holder writes NO pending state on lock loss (its
+    # cleanup must not clobber the current holder), so its
+    # own pre-written entry remains for reconciliation
+    # instead of being cleaned by a stale rewrite.
     cp, _, _ = checkpoint
     pending = tmp_path / "anchor-pending.json"
     prov = provider(chain, anchor_key,
@@ -1511,7 +1522,9 @@ def test_m3_publish_aborts_before_fee_when_lock_lost(
         prov.publish_record(cp)
     assert chain.sent == 0
     state = json.loads(pending.read_text())
-    assert state["entries"] == {}
+    assert set(state["entries"]) == {"1"}
+    assert state["entries"]["1"]["checkpoint_hash"] == \
+        cp["hash"]
 
 
 def test_pending_tampered_bounds_fail_before_fee(

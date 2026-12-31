@@ -392,7 +392,8 @@ def run_working_demo(out=print) -> int:
         working.add("hypothesis", "cache is the bottleneck",
                     source="agent", priority=10, created_at=T0)
         working.add("hypothesis", "cache is fine, disk is slow",
-                    source="agent", priority=60, created_at=T0)
+                    source="agent", priority=60, created_at=T0,
+                    claim=("disk", "bottleneck", "slow"))
         snap = working.snapshot(now=T0)
         out(f"[1] working set holds {len(snap)} items incl. "
             f"contradictory hypotheses: "
@@ -408,12 +409,12 @@ def run_working_demo(out=print) -> int:
             f"{[r['item_id'] for r in evicted]} (recorded, "
             f"reason={evicted[0]['reason']})")
         assert len(evicted) == 1
-        # Promotion without evidence earns zero fact credit.
+        # Promotion without evidence earns zero fact credit. The
+        # promoted triple/source are the item's declared claim and
+        # source -- promote() takes evidence, not a new fact.
         hyp = [i for i in working.snapshot(now=T0)
                if i.kind == "hypothesis"][0]
-        bare = working.promote(
-            hyp.id, memory, "disk", "bottleneck", "slow",
-            source="agent", at=T0)
+        bare = working.promote(hyp.id, memory, at=T0)
         out(f"[3] promote {hyp.id} without evidence: "
             f"{bare.outcome.value} -> {bare.status}; item stays "
             f"{working.get(hyp.id, now=T0).status}")
@@ -424,8 +425,7 @@ def run_working_demo(out=print) -> int:
             source="github:ZyeL13/super-zyel", data=commit,
             captured_at=T0)
         promoted = working.promote(
-            hyp.id, memory, "disk", "bottleneck", "slow",
-            source="agent", evidence=[ev],
+            hyp.id, memory, evidence=[ev],
             evidence_data={"gh:commit": commit}, at=T0)
         out(f"[4] promote with evidence: {promoted.outcome.value} "
             f"-> {promoted.status} fact {promoted.fact.id}; item "
@@ -905,12 +905,14 @@ def run_anchor_demo(out=print, *, key_path: str | None = None,
         scratch_key = keypair is None
         if scratch_key:
             keypair = KeyPair.generate()
-        # Pending submissions persist by default (M2): beside
-        # the anchoring key file when the keypair came from
-        # one (derived by the provider), else in a
-        # deterministic per-pubkey state dir under the system
-        # temp dir for scratch keys. A re-run reconciles
-        # instead of paying a second fee.
+        # Pending submissions persist by default (M2/S2):
+        # for a key file, the provider derives the canonical
+        # per-pubkey state dir (SUPER_ZYEL_STATE_DIR, else
+        # ~/.local/state/super-zyel) -- never beside the key
+        # file, so a copied key shares pending state. Scratch
+        # keys use a deterministic per-pubkey state dir under
+        # the system temp dir instead of polluting home. A
+        # re-run reconciles instead of paying a second fee.
         pending_dir = None
         if key_path is None:
             pending_dir = Path(tempfile.gettempdir()) / \

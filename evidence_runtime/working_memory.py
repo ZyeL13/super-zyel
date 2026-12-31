@@ -10,10 +10,24 @@ and a hard capacity bound.
 Working items are NOT facts. Holding a hypothesis here earns zero
 fact credit: an item becomes a semantic fact only through
 ``promote()``, which files it through semantic memory's existing
-gate path (``assert_fact``) with evidence. Without evidence the
-promotion is NEEDS_EVIDENCE/unverified in semantic memory and the
-working item stays put. Contradictory hypotheses coexist, labelled
+gate path (``assert_fact``) with evidence. Promotion is bound to
+the item: the fact triple must be the claim triple declared at
+``add()`` time (``claim=(subject, predicate, value)``, immutable
+thereafter) and the fact source must be the item's source; a
+caller-supplied triple/source that differs is refused, and an
+item with no declared claim cannot promote at all. Without
+evidence the promotion is NEEDS_EVIDENCE/unverified in semantic
+memory and the working item stays put; a promotion landing
+contested likewise leaves the item active (it is not resolved as
+promoted-trusted). Only a trusted/corroborated-trusted fact
+resolves the item. Contradictory hypotheses coexist, labelled
 as hypotheses; working memory does not adjudicate them.
+
+Expiry is a mutation-time rule, not just a view: an item due at
+the operation time cannot be promoted, updated, resurrected, or
+resolved. The attempt first records the ``expire`` event (the
+sweep is never silent) and then refuses; replay refuses the same
+shapes in a forged log.
 
 Capacity is explicit and eviction is recorded, never silent. Adding
 past capacity first expires due items, then evicts the lowest
@@ -40,7 +54,8 @@ from datetime import datetime
 from pathlib import Path
 
 from ._eventlog import EventLog, check_chain_record
-from .schema import GENESIS, now_iso
+from .memory import SemanticMemory
+from .schema import GENESIS, EvidenceRef, canonical, now_iso
 
 ITEM_KINDS = ("goal", "hypothesis", "observation", "open_question",
               "decision_pending")
@@ -54,9 +69,15 @@ _EVENTS = {"add", "update", "resolve", "expire", "evict"}
 _RECORD_KEYS = {"seq", "event", "at", "item_id", "item", "actor",
                 "reason", "prev_hash", "hash"}
 _ITEM_KEYS = {"id", "kind", "content", "source", "created_at",
-              "expires_at", "priority", "links"}
+              "expires_at", "priority", "links", "claim"}
+# Pre-claim-binding logs carry no "claim" key; they still load
+# (claim=None, so they cannot promote) rather than failing closed
+# on history written before the binding existed.
+_LEGACY_ITEM_KEYS = _ITEM_KEYS - {"claim"}
+_CLAIM_KEYS = {"subject", "predicate", "value"}
 _LINK_KEYS = {"kind", "id"}
 _ID_RE = re.compile(r"^wm-(\d{6})$")
+_FACT_ID_RE = re.compile(r"^mem-\d{6}$")
 
 
 def _is_iso_ts(value) -> bool:
@@ -128,8 +149,39 @@ def _check_priority(value) -> int:
     return value
 
 
+def _check_claim(claim) -> dict | None:
+    """The declared fact triple a promotion is bound to, or None.
+
+    Accepts a (subject, predicate, value) triple or an exact
+    {subject, predicate, value} dict; returns the canonical dict
+    form recorded in the log."""
+    if claim is None:
+        return None
+    if isinstance(claim, dict):
+        if set(claim) != _CLAIM_KEYS:
+            raise ValueError(
+                f"claim must have exactly {sorted(_CLAIM_KEYS)}")
+        subject, predicate, value = (claim["subject"],
+                                     claim["predicate"],
+                                     claim["value"])
+    elif isinstance(claim, (list, tuple)) and len(claim) == 3:
+        subject, predicate, value = claim
+    else:
+        raise ValueError(
+            "claim must be a (subject, predicate, value) triple")
+    return {"subject": _check_text("claim subject", subject),
+            "predicate": _check_text("claim predicate", predicate),
+            "value": _check_content(value)}
+
+
+def _claim_equal(a, b) -> bool:
+    """Canonical equality: 1, 1.0, and True are distinct values."""
+    return canonical(a) == canonical(b)
+
+
 def _validate_item(item) -> None:
-    if not isinstance(item, dict) or set(item) != _ITEM_KEYS:
+    if not isinstance(item, dict) or set(item) not in (
+            _ITEM_KEYS, _LEGACY_ITEM_KEYS):
         raise ValueError(
             f"working item must have exactly {sorted(_ITEM_KEYS)}")
     if not isinstance(item["id"], str) or not _ID_RE.match(item["id"]):
@@ -149,6 +201,9 @@ def _validate_item(item) -> None:
     _check_priority(item["priority"])
     if _check_links(item["links"]) != item["links"]:
         raise ValueError("working item links are not canonical")
+    if "claim" in item and not _claim_equal(
+            _check_claim(item["claim"]), item["claim"]):
+        raise ValueError("working item claim is not canonical")
 
 
 @dataclass(frozen=True)
@@ -167,6 +222,9 @@ class WorkingItem:
     record_seq: int
     record_hash: str
     reason: str | None = None
+    # Declared promotion triple {subject, predicate, value} or
+    # None (no claim declared: the item cannot promote).
+    claim: dict | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -178,6 +236,7 @@ class WorkingItem:
             "age_seconds": self.age_seconds,
             "record_seq": self.record_seq,
             "record_hash": self.record_hash, "reason": self.reason,
+            "claim": dict(self.claim) if self.claim else None,
         }
 
 
@@ -230,7 +289,9 @@ class WorkingMemory:
                 if item_id in items:
                     raise ValueError(f"duplicate working item {item_id}")
                 _validate_item(record["item"])
-                item = record["item"]
+                item = dict(record["item"])
+                legacy = "claim" not in item
+                item.setdefault("claim", None)
                 if item["id"] != item_id \
                         or item["created_at"] != record["at"] \
                         or item["source"] != record["actor"] \
@@ -239,6 +300,7 @@ class WorkingMemory:
                         "working add does not bind item/actor/time")
                 items[item_id] = {"item": item, "status": "active",
                                   "reason": None, "seq": i,
+                                  "legacy": legacy,
                                   "hash": record["hash"]}
                 active = sum(1 for s in items.values()
                              if s["status"] == "active")
@@ -255,17 +317,33 @@ class WorkingMemory:
                 raise ValueError(
                     f"working {event} on {state['status']} item "
                     f"{item_id}")
+            # Expiry binds at mutation time in replay too: a due
+            # item may only expire; update/resolve/evict after its
+            # expiry is internally impossible history (S2-2).
+            if event != "expire" and self._due(state, at):
+                raise ValueError(
+                    f"working {event} on expired item {item_id}: "
+                    "due items expire, they do not mutate or "
+                    "resurrect")
             if event == "update":
                 _validate_item(record["item"])
-                new, old = record["item"], state["item"]
+                new = dict(record["item"])
+                new.setdefault("claim", None)
+                old = state["item"]
                 if record["reason"] is not None or (
                         new["id"], new["kind"], new["source"],
                         new["created_at"]) != (
                         old["id"], old["kind"], old["source"],
-                        old["created_at"]):
+                        old["created_at"]) or not _claim_equal(
+                        new["claim"], old["claim"]):
                     raise ValueError(
                         "working update must keep id/kind/source/"
-                        "created_at immutable")
+                        "created_at/claim immutable")
+                if new["expires_at"] is not None and _parse_ts(
+                        new["expires_at"]) <= at:
+                    raise ValueError(
+                        "working update sets an expiry at or before "
+                        "the update time")
                 state["item"] = new
                 state["seq"], state["hash"] = i, record["hash"]
                 continue
@@ -273,6 +351,22 @@ class WorkingMemory:
                 raise ValueError(
                     f"working {event} must not carry an item snapshot")
             _check_text("reason", record["reason"])
+            if event == "resolve" and record["reason"].startswith(
+                    "promoted:"):
+                # A promotion resolution names a semantic fact and
+                # is only readable for an item that declared the
+                # claim it promoted (legacy pre-binding logs are
+                # the disclosed exception).
+                fact_id = record["reason"][len("promoted:"):]
+                if not _FACT_ID_RE.match(fact_id):
+                    raise ValueError(
+                        "working promoted resolution must name a "
+                        "mem- fact id")
+                if state["item"]["claim"] is None \
+                        and not state.get("legacy"):
+                    raise ValueError(
+                        "working promoted resolution on an item "
+                        "with no declared claim")
             if event == "expire":
                 expires = state["item"]["expires_at"]
                 if expires is None or at < _parse_ts(expires):
@@ -310,12 +404,41 @@ class WorkingMemory:
                 0.0, (now - _parse_ts(item["created_at"]))
                 .total_seconds()),
             record_seq=state["seq"], record_hash=state["hash"],
-            reason=state["reason"])
+            reason=state["reason"],
+            claim=dict(item["claim"]) if item.get("claim") else None)
+
+    def _check_monotonic(self, at: str) -> None:
+        """Refuse a backdated operation BEFORE any side effect in
+        either store (promote atomicity, S2-3)."""
+        if self._log.records and _parse_ts(at) < _parse_ts(
+                self._log.records[-1]["at"]):
+            raise ValueError(
+                "working event timestamps must be non-decreasing")
+
+    def _refuse_if_due(self, item_id: str, state: dict, *,
+                       actor: str, at: str, verb: str) -> None:
+        """S2-2: a due-but-unswept item is expired, not mutable.
+        Record the expire event first (never silent), then refuse.
+        Caller must have checked monotonicity so the expire record
+        itself is appendable."""
+        if state["status"] == "active" and self._due(
+                state, _parse_ts(at)):
+            self._log.append({
+                "event": "expire", "at": at, "item_id": item_id,
+                "item": None, "actor": actor, "reason": "expired"})
+            raise ValueError(
+                f"cannot {verb} expired item {item_id}: expiry "
+                f"{state['item']['expires_at']} reached at {at} "
+                "(expire recorded)")
 
     # -- operations ------------------------------------------------------
     def add(self, kind, content, *, source, priority: int = 50,
             links=None, created_at: str | None = None,
-            expires_at: str | None = None, **kwargs) -> WorkingItem:
+            expires_at: str | None = None, claim=None,
+            **kwargs) -> WorkingItem:
+        """Add an item. ``claim=(subject, predicate, value)``
+        declares, immutably, the fact triple ``promote()`` is bound
+        to; without it the item can never promote."""
         if kwargs:
             raise ValueError(
                 f"unexpected arguments {sorted(kwargs)}: working "
@@ -326,6 +449,7 @@ class WorkingMemory:
         source = _check_text("source", source)
         priority = _check_priority(priority)
         links = _check_links(links)
+        claim = _check_claim(claim)
         created_at = created_at or now_iso()
         if not _is_iso_ts(created_at):
             raise ValueError("created_at must be an ISO timestamp")
@@ -363,7 +487,7 @@ class WorkingMemory:
         item = {"id": item_id, "kind": kind, "content": content,
                 "source": source, "created_at": created_at,
                 "expires_at": expires_at, "priority": priority,
-                "links": links}
+                "links": links, "claim": claim}
         bodies.append({"event": "add", "at": created_at,
                        "item_id": item_id, "item": item,
                        "actor": source, "reason": None})
@@ -375,11 +499,14 @@ class WorkingMemory:
                expires_at=None, clear_expiry: bool = False,
                **kwargs) -> WorkingItem:
         if kwargs:
-            raise ValueError(f"unexpected arguments {sorted(kwargs)}")
+            raise ValueError(
+                f"unexpected arguments {sorted(kwargs)}: claim, "
+                "source, kind, and created_at are immutable")
         actor = _check_text("actor", actor)
         at = at or now_iso()
         if not _is_iso_ts(at):
             raise ValueError("at must be an ISO timestamp")
+        self._check_monotonic(at)
         items = self._items()
         state = items.get(item_id) if isinstance(item_id, str) else None
         if state is None:
@@ -394,13 +521,20 @@ class WorkingMemory:
             new["priority"] = _check_priority(priority)
         if links is not None:
             new["links"] = _check_links(links)
+        if expires_at is not None and not _is_iso_ts(expires_at):
+            raise ValueError("expires_at must be an ISO timestamp")
+        # Due at operation time: record expiry, refuse (no
+        # resurrection via clear_expiry / extended expiry either).
+        self._refuse_if_due(item_id, state, actor=actor, at=at,
+                            verb="update")
         if clear_expiry:
             new["expires_at"] = None
         elif expires_at is not None:
-            if not _is_iso_ts(expires_at) or _parse_ts(expires_at) \
-                    <= _parse_ts(new["created_at"]):
+            if _parse_ts(expires_at) <= _parse_ts(new["created_at"]) \
+                    or _parse_ts(expires_at) <= _parse_ts(at):
                 raise ValueError(
-                    "expires_at must be ISO after created_at")
+                    "expires_at must be ISO after created_at and "
+                    "after the update time")
             new["expires_at"] = expires_at
         self._log.append({"event": "update", "at": at,
                           "item_id": item_id, "item": new,
@@ -408,12 +542,18 @@ class WorkingMemory:
         return self._to_item(self._items()[item_id], _parse_ts(at))
 
     def _close(self, event: str, item_id, *, actor, reason,
-               at: str | None) -> WorkingItem:
+               at: str | None, _promoted: bool = False) -> WorkingItem:
         actor = _check_text("actor", actor)
         reason = _check_text("reason", reason)
+        if reason.startswith("promoted:") and not _promoted:
+            raise ValueError(
+                "promoted:<fact> resolutions are reserved for "
+                "promote(); a caller cannot record a promotion "
+                "that did not go through the gate")
         at = at or now_iso()
         if not _is_iso_ts(at):
             raise ValueError("at must be an ISO timestamp")
+        self._check_monotonic(at)
         items = self._items()
         state = items.get(item_id) if isinstance(item_id, str) else None
         if state is None:
@@ -421,6 +561,8 @@ class WorkingMemory:
         if state["status"] != "active":
             raise ValueError(
                 f"cannot {event} {state['status']} item {item_id}")
+        self._refuse_if_due(item_id, state, actor=actor, at=at,
+                            verb=event)
         self._log.append({"event": event, "at": at,
                           "item_id": item_id, "item": None,
                           "actor": actor, "reason": reason})
@@ -437,6 +579,7 @@ class WorkingMemory:
         at = at or now_iso()
         if not _is_iso_ts(at):
             raise ValueError("at must be an ISO timestamp")
+        self._check_monotonic(at)
         now = _parse_ts(at)
         items = self._items()
         due = [i for i in sorted(items)
@@ -450,17 +593,58 @@ class WorkingMemory:
             items = self._items()
         return [self._to_item(items[i], now) for i in due]
 
-    def promote(self, item_id, memory, subject, predicate, value, *,
-                source, evidence=None, evidence_data=None,
-                at: str | None = None):
+    def promote(self, item_id, memory, subject=None, predicate=None,
+                value=None, *, source=None, claim=None,
+                evidence=None, evidence_data=None,
+                at: str | None = None, **kwargs):
         """Promote a working item to semantic memory THROUGH THE GATE.
 
-        The working item itself earns nothing: ``memory.assert_fact``
-        re-runs the gate, so without recognised evidence the result
-        is unverified and the item stays active. Only an ACCEPTED
-        promotion resolves the working item, with the fact id as the
-        recorded resolution. Returns semantic memory's AssertResult."""
+        Bound to the item (S2-1): the promoted triple is the claim
+        declared at add() time and the fact source is the item's
+        source. The optional positional triple / ``claim=`` /
+        ``source=`` are accepted only when they exactly equal the
+        declared claim / item source; any mismatch is refused and
+        an item with no declared claim cannot promote.
+
+        Atomicity (S2-3): everything the resolution needs --
+        monotonic timestamp, item active and not due, binding,
+        evidence shape -- is validated BEFORE ``assert_fact``, so a
+        refused/failed promotion leaves semantic memory unchanged
+        and a retry is the first promotion, never corroboration of
+        a leaked fact. A second promote of a resolved item is
+        refused by the status check.
+
+        Without recognised evidence the result is unverified and
+        the item stays active. A contested landing also leaves the
+        item active (labelled by the returned fact status, never
+        resolved as promoted-trusted). Only a fact whose status is
+        trusted resolves the item, recorded ``promoted:<fact id>``.
+        Returns semantic memory's AssertResult."""
+        if kwargs:
+            raise ValueError(f"unexpected arguments {sorted(kwargs)}")
+        if type(memory) is not SemanticMemory:
+            raise ValueError(
+                "promote requires a SemanticMemory instance")
         at = at or now_iso()
+        if not _is_iso_ts(at):
+            raise ValueError("at must be an ISO timestamp")
+        # Validate evidence shape up front (mirroring assert_fact)
+        # so no deterministic failure can land after the assert.
+        evidence_list = list(evidence) if evidence is not None else []
+        if not all(isinstance(e, EvidenceRef)
+                   for e in evidence_list):
+            raise ValueError("evidence must be EvidenceRef objects")
+        if any(e.kind == "plan_report" for e in evidence_list):
+            raise ValueError(
+                "plan_report is planner-internal completion "
+                "evidence, never fact evidence")
+        if evidence_data is not None and (
+                not isinstance(evidence_data, dict) or not all(
+                    isinstance(k, str)
+                    and isinstance(v, (bytes, bytearray))
+                    for k, v in evidence_data.items())):
+            raise ValueError("evidence_data must map str -> bytes")
+        self._check_monotonic(at)
         items = self._items()
         state = items.get(item_id) if isinstance(item_id, str) else None
         if state is None:
@@ -468,14 +652,55 @@ class WorkingMemory:
         if state["status"] != "active":
             raise ValueError(
                 f"cannot promote {state['status']} item {item_id}")
+        item = state["item"]
+        declared = item.get("claim")
+        if declared is None:
+            raise ValueError(
+                f"cannot promote {item_id}: no claim triple was "
+                "declared at add() time, so there is nothing "
+                "bound to promote; add a new item with "
+                "claim=(subject, predicate, value)")
+        supplied = [subject, predicate, value]
+        if claim is not None and any(s is not None for s in supplied):
+            raise ValueError(
+                "supply the promotion triple once, not both "
+                "positionally and as claim=")
+        if claim is not None:
+            supplied_claim = _check_claim(claim)
+        elif any(s is not None for s in supplied):
+            if any(s is None for s in supplied):
+                raise ValueError(
+                    "promotion triple must be complete or omitted")
+            supplied_claim = _check_claim(tuple(supplied))
+        else:
+            supplied_claim = None
+        if supplied_claim is not None and not _claim_equal(
+                supplied_claim, declared):
+            raise ValueError(
+                "promotion triple does not match the item's "
+                f"declared claim {declared!r}; refusing to file a "
+                "different fact under this item")
+        if source is not None:
+            source = _check_text("source", source)
+            if source != item["source"]:
+                raise ValueError(
+                    "promotion source does not match the item's "
+                    f"source {item['source']!r}; refusing to file "
+                    "the item's claim under another source")
+        # Expiry last among refusals that record: a due item's
+        # expire event is recorded, then promotion refuses, with
+        # semantic memory untouched.
+        self._refuse_if_due(item_id, state, actor=item["source"],
+                            at=at, verb="promote")
         result = memory.assert_fact(
-            subject, predicate, value, source=source,
-            evidence=evidence, evidence_data=evidence_data,
+            declared["subject"], declared["predicate"],
+            declared["value"], source=item["source"],
+            evidence=evidence_list, evidence_data=evidence_data,
             asserted_at=at)
-        if result.fact is not None and result.status in (
-                "trusted", "contested", "corroborated"):
-            self.resolve(item_id, actor=source,
-                         resolution=f"promoted:{result.fact.id}", at=at)
+        if result.fact is not None and result.fact.status == "trusted":
+            self._close("resolve", item_id, actor=item["source"],
+                        reason=f"promoted:{result.fact.id}", at=at,
+                        _promoted=True)
         return result
 
     # -- query -----------------------------------------------------------

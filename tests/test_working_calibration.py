@@ -74,7 +74,7 @@ def test_promotion_without_evidence_earns_nothing():
     wm = WorkingMemory()
     memory = SemanticMemory()
     item = wm.add("hypothesis", "disk is slow", source="agent",
-                  created_at=T0)
+                  created_at=T0, claim=("disk", "bottleneck", "slow"))
     result = wm.promote(item.id, memory, "disk", "bottleneck",
                         "slow", source="agent", at=T0)
     assert result.status == "unverified"
@@ -229,8 +229,11 @@ def test_calibration_insufficient_below_minimum():
     assert report.resolved == 5
     assert report.brier is None and report.ece is None
     assert report.suggestion is None
-    # Explicit smaller minimum is the caller's stated choice.
-    assert store.report(min_resolved=5).brier == 0.01
+    # A smaller caller minimum cannot lower the MIN_RESOLVED
+    # floor (S2-4): still INSUFFICIENT, counts only.
+    lowered = store.report(min_resolved=5)
+    assert lowered.status == "INSUFFICIENT"
+    assert lowered.brier is None and lowered.min_resolved == 20
 
 
 def test_resolution_requires_gate_accepted_evidence():
@@ -296,11 +299,11 @@ def test_fact_prediction_integration_supersede_resolves_false():
         evidence=[ev("ev:a"), ev("ev:b", "test_report", REPORT)],
         evidence_data={"ev:a": COMMIT, "ev:b": REPORT}).fact
     assert fact.confidence == 0.65
-    pred = store.register_fact_prediction(fact)
+    pred = store.register_fact_prediction(fact, memory, created_at=T0)
     assert pred.confidence == 0.65 and pred.kind == "fact"
     assert pred.ref_id == fact.id
     with pytest.raises(ValueError, match="duplicate"):
-        store.register_fact_prediction(fact)
+        store.register_fact_prediction(fact, memory, created_at=T0)
     # Still trusted: resolves true through the gate.
     result = store.resolve_fact_prediction(
         pred.id, memory, source="resolver",
@@ -312,7 +315,7 @@ def test_fact_prediction_integration_supersede_resolves_false():
         "pkg", "channel", "stable", source="builder", asserted_at=T0,
         evidence=[ev("ev:d")],
         evidence_data={"ev:d": COMMIT}).fact
-    pred2 = store.register_fact_prediction(fact2, created_at=T1)
+    pred2 = store.register_fact_prediction(fact2, memory, created_at=T1)
     memory.assert_fact(
         "pkg", "channel", "beta", source="builder", asserted_at=T2,
         supersedes=fact2.id, reason="channel moved",
@@ -328,7 +331,7 @@ def test_fact_prediction_integration_supersede_resolves_false():
         "pkg", "rumour", "x", source="rumour",
         asserted_at="2026-12-31T03:00:00+00:00").fact
     with pytest.raises(ValueError):
-        store.register_fact_prediction(unverified)
+        store.register_fact_prediction(unverified, memory)
 
 
 def test_calibration_persistence_replay_tamper(tmp_path):
@@ -339,6 +342,7 @@ def test_calibration_persistence_replay_tamper(tmp_path):
     reloaded = CalibrationStore(path)
     assert reloaded.verify_chain(anchor=anchor)
     assert reloaded.report(min_resolved=3).resolved == 3
+    assert reloaded.report(min_resolved=3).status == "INSUFFICIENT"
     # Flip a recorded outcome and rechain: claim binding breaks.
     lines = path.read_text().splitlines()
     records = [json.loads(l) for l in lines]
@@ -387,6 +391,8 @@ def test_bins_edges_and_breakdown():
     assert report.status == "CALIBRATED"
     assert report.ece == 0.0
     assert report.bins[5]["count"] == 10
-    assert report.bins[9]["observed_frequency"] == 0.9
+    # Bins/groups below the min-n floor expose counts only (S2-5).
+    assert report.bins[9]["observed_frequency"] is None
     assert report.by_source["alice"]["status"] == "INSUFFICIENT"
+    assert report.by_source["alice"]["brier"] is None
     assert report.by_kind["forecast"]["resolved"] == 20

@@ -9,8 +9,16 @@ metadata -- as a Solana memo transaction, and can fetch it back.
 
 What goes on-chain, and nothing else:
 
-    {"checkpoint_hash":"<sha256 hex>","format":"super-zyel/anchor v1",
-     "seq":<int>,"signer_fingerprint":"<sha256 hex>"|null}
+    {"checkpoint_hash":"<sha256 hex>","format":"super-zyel/anchor v2",
+     "genesis_hash":"<base58 genesis hash>","seq":<int>,
+     "signer_fingerprint":"<sha256 hex>"|null}
+
+The genesis hash binds the memo to one cluster (audit c1bbc1f
+A5): a devnet anchor memo is no longer byte-identical to a
+mainnet one. Legacy v1 memos (no genesis binding; the live
+devnet seq-1 anchor is one) still parse and fetch, labelled
+``legacy-unbound`` in every record, and publish stays idempotent
+against them instead of paying for a second anchor.
 
 No store records, no memory, no chain-of-thought, no evidence
 bytes. The ledger stays chain-agnostic: this is one
@@ -27,15 +35,32 @@ paying the memo fee; it is not an identity key and holds no
 runtime scopes.
 
 Safety rails:
-  * Default cluster is devnet. A mainnet-looking endpoint is
-    REFUSED unless BOTH ``allow_mainnet=True`` and the
-    ``SUPER_ZYEL_ALLOW_MAINNET=1`` environment acknowledgement
-    are present, and mainnet is labelled in every record/result.
-    This build was proven on devnet only; mainnet is not enabled
-    by any shipped CLI path.
-  * publish() fetches first: a conflicting anchor for the same
-    seq is refused, an identical one is idempotent (no second
-    transaction, no second fee).
+  * Default endpoint is devnet, but cluster identity NEVER comes
+    from the URL (audit A1: substring matching labelled generic
+    mainnet endpoints ``custom`` and a userinfo trick
+    ``devnet``). Before publish or fetch credit the endpoint
+    itself is asked for its genesis hash (``getGenesisHash``)
+    and the cluster is identified from that alone. A mainnet
+    genesis is REFUSED unless BOTH ``allow_mainnet=True`` and
+    the ``SUPER_ZYEL_ALLOW_MAINNET=1`` acknowledgement are
+    present. An unrecognised genesis is ``custom-unidentified``:
+    publish is refused unless the operator explicitly declares
+    the cluster (``declared_cluster=``), and that declaration is
+    recorded as ``declared-not-verified`` in every record --
+    never silently upgraded to a verified label. This build
+    was proven on devnet only; mainnet is not enabled by any
+    shipped CLI path.
+  * publish() fetches first (paginated through the anchoring
+    key's whole visible history, audit A3): a conflicting
+    anchor for the same seq is refused, an identical one is
+    idempotent (no second transaction, no second fee). A
+    bounded search that cannot exhaust history fails explicitly
+    as search-incomplete; it never reads as "no anchor exists".
+  * publish() reports ``anchored`` only after the transaction
+    is observed confirmed (audit A2). Until then the record is
+    labelled ``submitted-unconfirmed``, and republishing through
+    the same provider reconciles the pending submission before
+    paying a second fee.
   * Balance is checked before sending; an unfunded anchoring
     key fails with a clear error, never a half-sent claim.
   * Airdrop helper is devnet/testnet only and reports faucet
@@ -78,19 +103,37 @@ from .gate import strict_json
 from .identity import KeyPair, ed25519_verify
 from .schema import canonical
 
-ANCHOR_FORMAT = "super-zyel/anchor v1"
+ANCHOR_FORMAT = "super-zyel/anchor v2"
+LEGACY_ANCHOR_FORMAT = "super-zyel/anchor v1"
 MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 DEVNET_RPC = "https://api.devnet.solana.com"
 TESTNET_RPC = "https://api.testnet.solana.com"
 MAINNET_RPC = "https://api.mainnet-beta.solana.com"
 MAINNET_ENV = "SUPER_ZYEL_ALLOW_MAINNET"
+# Cluster identity comes from the endpoint's genesis hash, never
+# from its URL (audit A1).
+DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+TESTNET_GENESIS_HASH = "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"
+MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+GENESIS_CLUSTERS = {
+    DEVNET_GENESIS_HASH: "devnet",
+    TESTNET_GENESIS_HASH: "testnet",
+    MAINNET_GENESIS_HASH: "mainnet-beta",
+}
+KNOWN_CLUSTERS = frozenset(GENESIS_CLUSTERS.values())
 # One signature, no priority fee: the base fee is 5000 lamports.
 # Require a little headroom so a fee change fails pre-flight
 # with a clear message instead of on-chain.
 MIN_ANCHOR_BALANCE_LAMPORTS = 10_000
 DEFAULT_AIRDROP_LAMPORTS = 1_000_000_000  # 1 devnet SOL
 MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024
-MAX_SIGNATURES_SEARCH = 1000
+# getSignaturesForAddress page size (RPC cap) and the default
+# bound on a full-history anchor search. Hitting the bound with
+# history unexhausted is an explicit search-incomplete failure
+# (audit A3), never a silent "absent".
+MAX_SIGNATURES_PAGE = 1000
+MAX_SIGNATURES_SEARCH = MAX_SIGNATURES_PAGE  # legacy alias: page size
+DEFAULT_MAX_SEARCH_SIGNATURES = 100_000
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _B58_ALPHABET = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
                  "abcdefghijkmnopqrstuvwxyz")
@@ -99,7 +142,16 @@ _B58_INDEX = {c: i for i, c in enumerate(_B58_ALPHABET)}
 
 class SolanaAnchorError(ValueError):
     """Anchoring failure: refused, unfunded, conflicting, or
-    malformed/untrusted RPC data. Never a silent success."""
+    malformed/untrusted RPC data. Never a silent success. Every
+    malformed-RPC path raises this type (audit A8), never a raw
+    ValueError/TypeError from deep in a parser."""
+
+
+class SolanaAnchorSearchIncomplete(SolanaAnchorError):
+    """The bounded anchor search could not exhaust the anchoring
+    key's history, so absence/conflict-freedom is unproven.
+    Publish and verify must fail on this, never treat it as
+    "no anchor exists" (audit A3)."""
 
 
 # ------------------------------------------------------------- base58
@@ -148,11 +200,28 @@ def _pubkey_bytes(value, what="anchoring pubkey") -> bytes:
 
 
 # -------------------------------------------------------- memo payload
-def anchor_payload(checkpoint: dict) -> dict:
-    """The exact dict published on-chain for a checkpoint."""
+def _genesis_hash(value, what="genesis hash") -> str:
+    """Validate a base58 32-byte genesis hash; return canonical
+    base58 spelling."""
+    if not isinstance(value, str) or not value:
+        raise SolanaAnchorError(f"{what} must be a base58 string")
+    try:
+        raw = b58decode(value)
+    except ValueError:
+        raise SolanaAnchorError(
+            f"{what} is not valid base58") from None
+    if len(raw) != 32 or b58encode(raw) != value:
+        raise SolanaAnchorError(
+            f"{what} must be canonical base58 for 32 bytes")
+    return value
+
+
+def anchor_payload(checkpoint: dict, genesis_hash: str) -> dict:
+    """The exact v2 dict published on-chain for a checkpoint,
+    bound to the cluster's genesis hash (audit A5)."""
     errors = validate_checkpoint_shape(checkpoint)
     if errors:
-        raise ValueError(f"invalid checkpoint: {errors}")
+        raise SolanaAnchorError(f"invalid checkpoint: {errors}")
     signer = checkpoint["signer"]
     return {
         "format": ANCHOR_FORMAT,
@@ -160,12 +229,13 @@ def anchor_payload(checkpoint: dict) -> dict:
         "checkpoint_hash": checkpoint["hash"],
         "signer_fingerprint": signer["fingerprint"] if signer
         else None,
+        "genesis_hash": _genesis_hash(genesis_hash),
     }
 
 
-def anchor_memo(checkpoint: dict) -> str:
-    """Canonical compact memo string for a checkpoint."""
-    return canonical(anchor_payload(checkpoint))
+def anchor_memo(checkpoint: dict, genesis_hash: str) -> str:
+    """Canonical compact v2 memo string for a checkpoint."""
+    return canonical(anchor_payload(checkpoint, genesis_hash))
 
 
 def parse_anchor_memo(text) -> dict | None:
@@ -173,19 +243,32 @@ def parse_anchor_memo(text) -> dict | None:
 
     A memo that is not byte-for-byte the canonical form of a
     well-shaped anchor payload is not an anchor, however close
-    it looks. Returns the payload dict or None (not ours /
-    malformed); never raises on memo content."""
+    it looks. v2 payloads carry the cluster genesis hash; v1
+    payloads (legacy, no cluster binding) still parse so the
+    existing devnet anchor stays fetchable -- callers label
+    them ``legacy-unbound``. Returns the payload dict or None
+    (not ours / malformed); never raises on memo content."""
     if not isinstance(text, str) or len(text) > 1024:
         return None
     try:
         payload = strict_json(text.encode("utf-8"))
     except (ValueError, RecursionError):
         return None
-    if not isinstance(payload, dict) or set(payload) != {
-            "format", "seq", "checkpoint_hash",
-            "signer_fingerprint"}:
+    if not isinstance(payload, dict):
         return None
-    if payload["format"] != ANCHOR_FORMAT:
+    if payload.get("format") == ANCHOR_FORMAT:
+        if set(payload) != {"format", "seq", "checkpoint_hash",
+                            "signer_fingerprint", "genesis_hash"}:
+            return None
+        try:
+            _genesis_hash(payload["genesis_hash"])
+        except SolanaAnchorError:
+            return None
+    elif payload.get("format") == LEGACY_ANCHOR_FORMAT:
+        if set(payload) != {"format", "seq", "checkpoint_hash",
+                            "signer_fingerprint"}:
+            return None
+    else:
         return None
     if type(payload["seq"]) is not int or payload["seq"] < 1:
         return None
@@ -292,17 +375,6 @@ def _default_transport(url: str, payload: dict, timeout: float) -> dict:
     return parsed
 
 
-def _cluster_of(rpc_url: str) -> str:
-    lowered = rpc_url.lower()
-    if "mainnet" in lowered:
-        return "mainnet-beta"
-    if "devnet" in lowered:
-        return "devnet"
-    if "testnet" in lowered:
-        return "testnet"
-    return "custom"
-
-
 class SolanaAnchorProvider:
     """AnchorProvider over Solana memo transactions.
 
@@ -311,32 +383,66 @@ class SolanaAnchorProvider:
     given they must agree. ``transport`` is injectable for
     tests: callable(url, payload_dict) -> response_dict; the
     default is urllib JSON-RPC. No network happens at
-    construction."""
+    construction, so cluster identity is unknown until
+    ``identify_cluster()`` asks the endpoint for its genesis
+    hash -- the URL never labels the cluster (audit A1).
+    ``declared_cluster`` is the operator's explicit declaration
+    for an endpoint whose genesis hash is unrecognised; it is
+    recorded as declared-not-verified, and a declaration that
+    contradicts a recognised genesis hash is refused."""
+
+    # verify_bundle (audit A4): this provider is external
+    # publication, and says so in a machine-readable way.
+    anchor_kind = "solana-onchain"
+    external_publication = True
 
     def __init__(self, keypair: KeyPair | None = None, *,
                  anchoring_pubkey=None,
                  rpc_url: str = DEVNET_RPC,
                  allow_mainnet: bool = False,
+                 declared_cluster: str | None = None,
+                 max_search_signatures: int =
+                 DEFAULT_MAX_SEARCH_SIGNATURES,
+                 confirm_attempts: int = 30,
+                 confirm_delay_seconds: float = 2.0,
+                 sleep=time.sleep,
                  transport=None, timeout: float = 30.0):
         if not isinstance(rpc_url, str) or not rpc_url.startswith(
                 ("https://", "http://")):
             raise ValueError("rpc_url must be an http(s) URL")
         if type(allow_mainnet) is not bool:
             raise ValueError("allow_mainnet must be a bool")
+        if declared_cluster is not None and \
+                declared_cluster not in KNOWN_CLUSTERS:
+            raise ValueError(
+                "declared_cluster must be one of "
+                f"{sorted(KNOWN_CLUSTERS)} or None")
+        if type(max_search_signatures) is not int \
+                or max_search_signatures < 1:
+            raise ValueError("max_search_signatures must be a "
+                             "positive int")
+        if type(confirm_attempts) is not int \
+                or confirm_attempts < 1:
+            raise ValueError("confirm_attempts must be a "
+                             "positive int")
+        if type(confirm_delay_seconds) not in (int, float) \
+                or isinstance(confirm_delay_seconds, bool) \
+                or confirm_delay_seconds < 0:
+            raise ValueError("confirm_delay_seconds must be >= 0")
         self.rpc_url = rpc_url
-        self.cluster = _cluster_of(rpc_url)
-        if self.cluster == "mainnet-beta":
-            if not allow_mainnet:
-                raise SolanaAnchorError(
-                    "mainnet-beta endpoint refused: anchoring is "
-                    "devnet-only unless allow_mainnet=True AND "
-                    f"{MAINNET_ENV}=1 are both set explicitly")
-            if os.environ.get(MAINNET_ENV) != "1":
-                raise SolanaAnchorError(
-                    "mainnet-beta endpoint refused: "
-                    f"{MAINNET_ENV}=1 acknowledgement is required "
-                    "in addition to allow_mainnet=True")
         self.allow_mainnet = allow_mainnet
+        self.declared_cluster = declared_cluster
+        self._max_search_signatures = max_search_signatures
+        self._confirm_attempts = confirm_attempts
+        self._confirm_delay_seconds = confirm_delay_seconds
+        self._sleep = sleep
+        self._genesis_hash: str | None = None
+        self._identified_cluster: str | None = None
+        self._cluster_source: str | None = None
+        # seq -> submitted-but-unconfirmed record, so a republish
+        # through this provider reconciles before paying again
+        # (audit A2).
+        self._pending: dict[int, dict] = {}
         if keypair is not None and not isinstance(keypair, KeyPair):
             raise ValueError("keypair must be a KeyPair")
         self.keypair = keypair
@@ -368,22 +474,119 @@ class SolanaAnchorProvider:
     def anchoring_pubkey_b58(self) -> str:
         return b58encode(self._pubkey)
 
+    @property
+    def cluster(self) -> str:
+        """Identified cluster, else the operator declaration,
+        else ``unidentified``. Never derived from the URL."""
+        return self._identified_cluster \
+            or self.declared_cluster or "unidentified"
+
+    @property
+    def genesis_hash(self) -> str | None:
+        return self._genesis_hash
+
+    @property
+    def cluster_source(self) -> str | None:
+        """``genesis-hash`` (endpoint-identified),
+        ``declared-not-verified`` (operator declaration for an
+        unrecognised genesis), or None before identification."""
+        return self._cluster_source
+
     def explorer_url(self, tx_signature: str) -> str:
-        suffix = "" if self.cluster == "mainnet-beta" \
-            else f"?cluster={self.cluster}"
+        cluster = self.cluster
+        suffix = "" if cluster in ("mainnet-beta", "unidentified",
+                                   "custom-unidentified") \
+            else f"?cluster={cluster}"
         return (f"https://explorer.solana.com/tx/{tx_signature}"
                 f"{suffix}")
+
+    def identify_cluster(self, *, refresh: bool = False) -> str:
+        """Ask the endpoint for its genesis hash and identify
+        the cluster from that alone (audit A1). Cached, but
+        publish/fetch re-ask (``refresh=True``) so an endpoint
+        cannot present one cluster at identification and serve
+        another cluster's history afterwards; a changed genesis
+        is refused. Mainnet genesis requires the double
+        acknowledgement whatever the URL looks like; an
+        unrecognised genesis is ``custom-unidentified`` unless
+        the operator declared a cluster, recorded
+        declared-not-verified. A declaration contradicting a
+        recognised genesis is refused."""
+        if self._identified_cluster is not None and not refresh:
+            return self._identified_cluster
+        result = self._rpc("getGenesisHash", [])
+        genesis = _genesis_hash(result, "RPC getGenesisHash result")
+        if self._genesis_hash is not None \
+                and genesis != self._genesis_hash:
+            raise SolanaAnchorError(
+                "endpoint genesis hash changed mid-session "
+                f"({self._genesis_hash} -> {genesis}); refusing "
+                "to credit anchors across a cluster switch")
+        known = GENESIS_CLUSTERS.get(genesis)
+        if known is not None:
+            if self.declared_cluster is not None \
+                    and self.declared_cluster != known:
+                raise SolanaAnchorError(
+                    f"declared cluster {self.declared_cluster!r} "
+                    f"contradicts endpoint genesis hash "
+                    f"{genesis} ({known}); refusing to mislabel "
+                    "the cluster")
+            cluster, source = known, "genesis-hash"
+        elif self.declared_cluster is not None:
+            cluster = self.declared_cluster
+            source = "declared-not-verified"
+        else:
+            cluster, source = "custom-unidentified", "genesis-hash"
+        if cluster == "mainnet-beta":
+            if not self.allow_mainnet:
+                raise SolanaAnchorError(
+                    "mainnet-beta endpoint refused (identified by "
+                    f"genesis hash {genesis}, not by URL): "
+                    "anchoring is devnet-only unless "
+                    "allow_mainnet=True AND "
+                    f"{MAINNET_ENV}=1 are both set explicitly")
+            if os.environ.get(MAINNET_ENV) != "1":
+                raise SolanaAnchorError(
+                    "mainnet-beta endpoint refused (identified by "
+                    f"genesis hash {genesis}, not by URL): "
+                    f"{MAINNET_ENV}=1 acknowledgement is required "
+                    "in addition to allow_mainnet=True")
+        self._genesis_hash = genesis
+        self._identified_cluster = cluster
+        self._cluster_source = source
+        return cluster
+
+    def _require_publishable_cluster(self) -> str:
+        cluster = self.identify_cluster(refresh=True)
+        if cluster == "custom-unidentified":
+            raise SolanaAnchorError(
+                "publish refused: endpoint genesis hash "
+                f"{self._genesis_hash} is not a recognised "
+                "cluster and no declared_cluster was supplied; "
+                "an unidentified cluster must not publish under "
+                "a devnet claim. Declare the cluster explicitly "
+                "(recorded declared-not-verified) if this is a "
+                "custom endpoint you operate.")
+        return cluster
 
     # -- RPC plumbing: every response shape-validated, fail closed
     def _rpc(self, method: str, params: list):
         self._rpc_id += 1
         payload = {"jsonrpc": "2.0", "id": self._rpc_id,
                    "method": method, "params": params}
-        response = self._transport(self.rpc_url, payload)
+        try:
+            response = self._transport(self.rpc_url, payload)
+        except SolanaAnchorError:
+            raise
+        except Exception as exc:  # audit A8: uniform error type
+            raise SolanaAnchorError(
+                f"RPC {method}: transport failed: "
+                f"{type(exc).__name__}: {exc}") from None
         if not isinstance(response, dict):
             raise SolanaAnchorError(
                 f"RPC {method}: response is not an object")
         if response.get("jsonrpc") != "2.0" \
+                or type(response.get("id")) is not int \
                 or response.get("id") != self._rpc_id:
             raise SolanaAnchorError(
                 f"RPC {method}: jsonrpc/id mismatch (untrusted "
@@ -400,6 +603,7 @@ class SolanaAnchorProvider:
         return response["result"]
 
     def balance_lamports(self) -> int:
+        self.identify_cluster(refresh=True)
         result = self._rpc("getBalance", [
             self.anchoring_pubkey_b58, {"commitment": "confirmed"}])
         value = result.get("value") if isinstance(result, dict) \
@@ -418,10 +622,12 @@ class SolanaAnchorProvider:
         closed (HTTP 410, verified 2026-12-31); devnet SOL then
         comes from https://faucet.solana.com or another funded
         devnet wallet, and this helper reports that honestly."""
-        if self.cluster not in ("devnet", "testnet"):
+        cluster = self.identify_cluster(refresh=True)
+        if cluster not in ("devnet", "testnet"):
             raise SolanaAnchorError(
-                f"airdrop refused on cluster {self.cluster!r}: "
-                "faucets exist on devnet/testnet only")
+                f"airdrop refused on cluster {cluster!r} "
+                f"({self._cluster_source}): faucets exist on "
+                "devnet/testnet only")
         if type(lamports) is not int or lamports <= 0 \
                 or lamports > 2_000_000_000:
             raise ValueError("airdrop lamports out of range")
@@ -460,14 +666,20 @@ class SolanaAnchorProvider:
             f"{self.cluster} (airdrop unconfirmed or faucet "
             "rate-limited)")
 
-    def _recent_blockhash(self) -> bytes:
+    def _recent_blockhash(self) -> tuple[bytes, int]:
+        """(blockhash, lastValidBlockHeight) -- the height past
+        which a transaction using this blockhash can no longer
+        land, needed for confirmation/expiry (audit A2)."""
         result = self._rpc("getLatestBlockhash",
                            [{"commitment": "confirmed"}])
         value = result.get("value") if isinstance(result, dict) \
             else None
         blockhash = value.get("blockhash") if isinstance(
             value, dict) else None
-        if not isinstance(blockhash, str):
+        last_valid = value.get("lastValidBlockHeight") \
+            if isinstance(value, dict) else None
+        if not isinstance(blockhash, str) \
+                or type(last_valid) is not int or last_valid < 0:
             raise SolanaAnchorError(
                 "RPC getLatestBlockhash: malformed result")
         try:
@@ -480,19 +692,105 @@ class SolanaAnchorProvider:
             raise SolanaAnchorError(
                 "RPC getLatestBlockhash: blockhash is not "
                 "32 bytes")
-        return raw
+        return raw, last_valid
+
+    def _signature_status(self, signature: str) -> dict | None:
+        """One getSignatureStatuses probe, shape-validated.
+        Returns the status dict or None when the RPC has never
+        seen the signature."""
+        result = self._rpc("getSignatureStatuses", [
+            [signature], {"searchTransactionHistory": True}])
+        value = result.get("value") if isinstance(result, dict) \
+            else None
+        if not isinstance(value, list) or len(value) != 1:
+            raise SolanaAnchorError(
+                "RPC getSignatureStatuses: malformed value")
+        status = value[0]
+        if status is None:
+            return None
+        if not isinstance(status, dict):
+            raise SolanaAnchorError(
+                "RPC getSignatureStatuses: malformed status")
+        confirmation = status.get("confirmationStatus")
+        if confirmation is not None and confirmation not in (
+                "processed", "confirmed", "finalized"):
+            raise SolanaAnchorError(
+                "RPC getSignatureStatuses: unknown "
+                "confirmationStatus")
+        slot = status.get("slot")
+        if slot is not None and type(slot) is not int:
+            raise SolanaAnchorError(
+                "RPC getSignatureStatuses: malformed slot")
+        return status
+
+    def _block_height(self) -> int:
+        result = self._rpc("getBlockHeight",
+                           [{"commitment": "confirmed"}])
+        if type(result) is not int or result < 0:
+            raise SolanaAnchorError(
+                "RPC getBlockHeight: malformed result")
+        return result
+
+    def _confirm(self, record: dict) -> dict:
+        """Poll until the submitted anchor tx is confirmed or
+        its blockhash validity expires (audit A2). Mutates and
+        returns ``record`` with status ``anchored`` (slot set)
+        or ``submitted-unconfirmed``; a failed tx raises."""
+        signature = record["tx_signature"]
+        last_valid = record["last_valid_block_height"]
+        for attempt in range(self._confirm_attempts):
+            status = self._signature_status(signature)
+            if status is not None:
+                if status.get("err") is not None:
+                    self._pending.pop(record["seq"], None)
+                    raise SolanaAnchorError(
+                        f"anchor transaction {signature} failed "
+                        f"on {self.cluster}: {status['err']!r}; "
+                        "nothing was anchored")
+                if status.get("confirmationStatus") in (
+                        "confirmed", "finalized"):
+                    record["status"] = "anchored"
+                    record["slot"] = status.get("slot")
+                    record["confirmation_status"] = \
+                        status["confirmationStatus"]
+                    self._pending.pop(record["seq"], None)
+                    return record
+            # Not confirmed (yet): expired blockhash validity
+            # with no confirmation means it can no longer land
+            # as submitted -- label it, never claim anchored.
+            if self._block_height() > last_valid:
+                record["status"] = "submitted-unconfirmed"
+                record["confirmation_status"] = \
+                    status.get("confirmationStatus") \
+                    if status else None
+                return record
+            if attempt + 1 < self._confirm_attempts:
+                self._sleep(self._confirm_delay_seconds)
+        record["status"] = "submitted-unconfirmed"
+        return record
 
     # -- AnchorProvider protocol
     def publish(self, checkpoint: dict) -> str:
         """Anchor a checkpoint hash on-chain. Returns the
-        checkpoint hash (protocol shape); the transaction
-        signature is available via publish_record(). Idempotent
+        checkpoint hash (protocol shape) only once the anchor
+        is confirmed; a submitted-but-unconfirmed anchor raises
+        instead of reporting success (audit A2) -- use
+        publish_record() for the labelled record. Idempotent
         for an identical existing anchor; conflicting anchor
         for the same seq is refused before any fee is spent."""
-        return self.publish_record(checkpoint)["checkpoint_hash"]
+        record = self.publish_record(checkpoint)
+        if record["status"] != "anchored":
+            raise SolanaAnchorError(
+                f"anchor for seq {record['seq']} submitted but "
+                f"unconfirmed on {self.cluster} (tx "
+                f"{record['tx_signature']}); not reporting it "
+                "as anchored -- reconcile via publish_record() "
+                "before paying again")
+        return record["checkpoint_hash"]
 
     def publish_record(self, checkpoint: dict) -> dict:
-        payload = anchor_payload(checkpoint)
+        cluster = self._require_publishable_cluster()
+        payload = anchor_payload(checkpoint, self._genesis_hash)
         existing = self.fetch_record(payload["seq"])
         if existing is not None:
             if existing["checkpoint_hash"] \
@@ -501,11 +799,37 @@ class SolanaAnchorProvider:
                     != payload["signer_fingerprint"]:
                 raise SolanaAnchorError(
                     f"conflicting anchor for seq {payload['seq']} "
-                    f"already on {self.cluster}: "
+                    f"already on {cluster}: "
                     f"{existing['checkpoint_hash']} (tx "
                     f"{existing['tx_signature']}); refusing to "
                     "publish a second, different anchor")
+            # Identical anchor already confirmed on-chain --
+            # including a legacy v1 memo (labelled in the
+            # record); never pay for a second one.
+            self._pending.pop(payload["seq"], None)
             return {**existing, "already_anchored": True}
+        pending = self._pending.get(payload["seq"])
+        if pending is not None:
+            if pending["checkpoint_hash"] \
+                    != payload["checkpoint_hash"] or \
+                    pending["signer_fingerprint"] \
+                    != payload["signer_fingerprint"]:
+                raise SolanaAnchorError(
+                    f"conflicting submitted-unconfirmed anchor "
+                    f"for seq {payload['seq']} (tx "
+                    f"{pending['tx_signature']}); refusing to "
+                    "publish a different anchor over it")
+            # Reconcile the earlier submission before paying
+            # again (audit A2): still landing or confirmed ->
+            # no second fee; provably expired -> fall through
+            # and resubmit.
+            reconciled = self._confirm(dict(pending))
+            if reconciled["status"] == "anchored":
+                return {**reconciled, "already_anchored": True}
+            if self._block_height() \
+                    <= pending["last_valid_block_height"]:
+                return {**reconciled, "already_anchored": False}
+            self._pending.pop(payload["seq"], None)
         if self.keypair is None:
             raise SolanaAnchorError(
                 "publish requires the anchoring keypair; this "
@@ -519,7 +843,7 @@ class SolanaAnchorProvider:
                 "the memo fee; fund it (devnet: request_airdrop) "
                 "and retry -- nothing was sent")
         memo = canonical(payload)
-        blockhash = self._recent_blockhash()
+        blockhash, last_valid = self._recent_blockhash()
         tx = build_signed_memo_transaction(
             self.keypair, blockhash, memo)
         result = self._rpc("sendTransaction", [
@@ -545,14 +869,26 @@ class SolanaAnchorProvider:
                 "RPC sendTransaction returned a signature that "
                 "does not match the transaction we signed; "
                 "refusing to report it as our anchor")
-        return {"seq": payload["seq"],
-                "checkpoint_hash": payload["checkpoint_hash"],
-                "signer_fingerprint":
-                    payload["signer_fingerprint"],
-                "tx_signature": result, "slot": None,
-                "block_time": None, "cluster": self.cluster,
-                "anchoring_pubkey": self.anchoring_pubkey_b58,
-                "already_anchored": False}
+        record = {"seq": payload["seq"],
+                  "checkpoint_hash": payload["checkpoint_hash"],
+                  "signer_fingerprint":
+                      payload["signer_fingerprint"],
+                  "tx_signature": result, "slot": None,
+                  "block_time": None, "cluster": cluster,
+                  "cluster_source": self._cluster_source,
+                  "genesis_hash": self._genesis_hash,
+                  "anchor_format": ANCHOR_FORMAT,
+                  "cluster_binding": "genesis-bound",
+                  "status": "submitted-unconfirmed",
+                  "confirmation_status": None,
+                  "last_valid_block_height": last_valid,
+                  "anchoring_pubkey": self.anchoring_pubkey_b58,
+                  "already_anchored": False}
+        # Remember the submission before confirming, so even a
+        # confirmation-RPC failure leaves a reconcilable pending
+        # record instead of an invitation to pay again.
+        self._pending[payload["seq"]] = dict(record)
+        return self._confirm(record)
 
     def fetch(self, seq: int) -> str | None:
         """Protocol shape: anchored checkpoint hash or None."""
@@ -560,73 +896,121 @@ class SolanaAnchorProvider:
         return record["checkpoint_hash"] if record else None
 
     def fetch_record(self, seq: int, *,
-                     search_limit: int = MAX_SIGNATURES_SEARCH,
+                     search_limit: int = MAX_SIGNATURES_PAGE,
+                     max_search_signatures: int | None = None,
                      ) -> dict | None:
         """Find the anchor for ``seq`` published by the pinned
-        anchoring key. Returns {seq, checkpoint_hash,
-        signer_fingerprint, tx_signature, slot, block_time,
-        cluster, anchoring_pubkey} or None when no such anchor
-        is visible. Conflicting anchors (same seq, different
-        hash, both from the pinned key) fail closed."""
+        anchoring key, paginating the key's whole visible
+        history with the ``before`` cursor (audit A3). Returns
+        the anchor record, or None only when history is
+        exhausted and no anchor exists. Hitting
+        ``max_search_signatures`` first raises
+        SolanaAnchorSearchIncomplete -- absence and
+        conflict-freedom are unproven, and publish/verify must
+        not treat that as "no anchor". Conflicting anchors
+        (same seq, different hash, both from the pinned key)
+        fail closed. Every listed transaction is fetched and
+        re-verified: no memo-hint or err prefilter a lying RPC
+        could use to hide an anchor (audit A7)."""
         if type(seq) is not int or seq < 1:
             raise ValueError("anchor seq must be a positive int")
         if type(search_limit) is not int or not (
-                1 <= search_limit <= MAX_SIGNATURES_SEARCH):
-            raise ValueError("search_limit out of range")
-        signatures = self._rpc("getSignaturesForAddress", [
-            self.anchoring_pubkey_b58,
-            {"limit": search_limit, "commitment": "confirmed"}])
-        if not isinstance(signatures, list):
-            raise SolanaAnchorError(
-                "RPC getSignaturesForAddress: result is not a "
-                "list")
+                1 <= search_limit <= MAX_SIGNATURES_PAGE):
+            raise ValueError("search_limit (page size) out of "
+                             "range")
+        if max_search_signatures is None:
+            max_search_signatures = self._max_search_signatures
+        if type(max_search_signatures) is not int \
+                or max_search_signatures < 1:
+            raise ValueError("max_search_signatures must be a "
+                             "positive int")
+        self.identify_cluster(refresh=True)
         found = None
-        for entry in signatures:
-            if not isinstance(entry, dict):
+        seen: set[str] = set()
+        cursor = None
+        scanned = 0
+        while True:
+            opts = {"limit": search_limit,
+                    "commitment": "confirmed"}
+            if cursor is not None:
+                opts["before"] = cursor
+            signatures = self._rpc("getSignaturesForAddress", [
+                self.anchoring_pubkey_b58, opts])
+            if not isinstance(signatures, list):
                 raise SolanaAnchorError(
-                    "RPC getSignaturesForAddress: malformed entry")
-            if entry.get("err") is not None:
-                continue  # failed tx anchors nothing
-            sig = entry.get("signature")
-            if not isinstance(sig, str) or not sig:
+                    "RPC getSignaturesForAddress: result is not "
+                    "a list")
+            if len(signatures) > search_limit:
                 raise SolanaAnchorError(
-                    "RPC getSignaturesForAddress: entry without "
-                    "signature")
-            # Cheap pre-filter only: the memo field in the
-            # signature listing is RPC-asserted; the transaction
-            # itself is always fetched and re-verified below.
-            memo_hint = entry.get("memo")
-            if isinstance(memo_hint, str) and \
-                    ANCHOR_FORMAT not in memo_hint:
-                continue
-            record = self._anchor_from_transaction(sig, entry)
-            if record is None or record["seq"] != seq:
-                continue
-            if found is not None and (
-                    found["checkpoint_hash"]
-                    != record["checkpoint_hash"] or
-                    found["signer_fingerprint"]
-                    != record["signer_fingerprint"]):
-                raise SolanaAnchorError(
-                    f"conflicting anchors for seq {seq} from "
-                    f"anchoring key {self.anchoring_pubkey_b58} "
-                    f"on {self.cluster}: "
-                    f"{found['checkpoint_hash']} (tx "
-                    f"{found['tx_signature']}) vs "
-                    f"{record['checkpoint_hash']} (tx "
-                    f"{record['tx_signature']}); refusing to pick "
-                    "a winner")
-            if found is None:
-                found = record
-        return found
+                    "RPC getSignaturesForAddress: page exceeds "
+                    "requested limit")
+            page_sigs = []
+            for entry in signatures:
+                if not isinstance(entry, dict):
+                    raise SolanaAnchorError(
+                        "RPC getSignaturesForAddress: malformed "
+                        "entry")
+                sig = entry.get("signature")
+                if not isinstance(sig, str) or not sig:
+                    raise SolanaAnchorError(
+                        "RPC getSignaturesForAddress: entry "
+                        "without signature")
+                try:
+                    if len(b58decode(sig)) != 64:
+                        raise ValueError
+                except ValueError:
+                    raise SolanaAnchorError(
+                        "RPC getSignaturesForAddress: signature "
+                        "is not 64-byte base58") from None
+                page_sigs.append(sig)
+            fresh = [s for s in page_sigs if s not in seen]
+            if signatures and not fresh:
+                raise SolanaAnchorSearchIncomplete(
+                    "anchor search incomplete: signature listing "
+                    "made no progress (repeated page); absence "
+                    f"of an anchor for seq {seq} is unproven")
+            for sig in fresh:
+                seen.add(sig)
+                scanned += 1
+                if scanned > max_search_signatures:
+                    raise SolanaAnchorSearchIncomplete(
+                        "anchor search incomplete: scanned "
+                        f"{max_search_signatures} signatures "
+                        "without exhausting the anchoring key's "
+                        f"history; absence of an anchor for seq "
+                        f"{seq} is unproven")
+                record = self._anchor_from_transaction(sig)
+                if record is None or record["seq"] != seq:
+                    continue
+                if found is not None and (
+                        found["checkpoint_hash"]
+                        != record["checkpoint_hash"] or
+                        found["signer_fingerprint"]
+                        != record["signer_fingerprint"]):
+                    raise SolanaAnchorError(
+                        f"conflicting anchors for seq {seq} "
+                        f"from anchoring key "
+                        f"{self.anchoring_pubkey_b58} on "
+                        f"{self.cluster}: "
+                        f"{found['checkpoint_hash']} (tx "
+                        f"{found['tx_signature']}) vs "
+                        f"{record['checkpoint_hash']} (tx "
+                        f"{record['tx_signature']}); refusing to "
+                        "pick a winner")
+                if found is None:
+                    found = record
+            if len(signatures) < search_limit:
+                return found  # history exhausted
+            cursor = page_sigs[-1]
 
-    def _anchor_from_transaction(self, signature: str,
-                                 listing_entry: dict) -> dict | None:
+    def _anchor_from_transaction(self, signature: str) -> dict | None:
         """Fetch one transaction and extract our anchor memo,
         or None when the tx carries no anchor memo from the
         pinned key. Malformed RPC shapes fail closed; a memo
         from another signer or another program is simply not
-        our anchor (ignored, never credited)."""
+        our anchor (ignored, never credited). Two conflicting
+        anchor memos in one transaction fail closed instead of
+        first-wins (audit A6)."""
         result = self._rpc("getTransaction", [
             signature,
             {"encoding": "json", "commitment": "confirmed",
@@ -637,8 +1021,12 @@ class SolanaAnchorProvider:
             raise SolanaAnchorError(
                 "RPC getTransaction: result is not an object")
         meta = result.get("meta")
-        if isinstance(meta, dict) and meta.get("err") is not None:
-            return None
+        if not isinstance(meta, dict):
+            raise SolanaAnchorError(
+                "RPC getTransaction: malformed meta")
+        if meta.get("err") is not None:
+            return None  # failed tx anchors nothing (meta is
+            # part of the fetched tx, not a listing hint)
         tx = result.get("transaction")
         if not isinstance(tx, dict):
             raise SolanaAnchorError(
@@ -711,6 +1099,7 @@ class SolanaAnchorProvider:
         if block_time is not None and type(block_time) is not int:
             raise SolanaAnchorError(
                 "RPC getTransaction: malformed blockTime")
+        payloads = []
         for instruction in instructions:
             if not isinstance(instruction, dict):
                 raise SolanaAnchorError(
@@ -726,6 +1115,7 @@ class SolanaAnchorProvider:
             accounts = instruction.get("accounts")
             data_b58 = instruction.get("data")
             if not isinstance(accounts, list) \
+                    or not all(type(a) is int for a in accounts) \
                     or not isinstance(data_b58, str):
                 raise SolanaAnchorError(
                     "RPC getTransaction: malformed memo "
@@ -744,17 +1134,38 @@ class SolanaAnchorProvider:
             payload = parse_anchor_memo(memo_text)
             if payload is None:
                 continue
-            return {"seq": payload["seq"],
-                    "checkpoint_hash":
-                        payload["checkpoint_hash"],
-                    "signer_fingerprint":
-                        payload["signer_fingerprint"],
-                    "tx_signature": signature,
-                    "slot": slot, "block_time": block_time,
-                    "cluster": self.cluster,
-                    "anchoring_pubkey":
-                        self.anchoring_pubkey_b58}
-        return None
+            if payload["format"] == ANCHOR_FORMAT and \
+                    payload["genesis_hash"] != self._genesis_hash:
+                continue  # bound to another cluster; not an
+                # anchor on this one (audit A5)
+            payloads.append(payload)
+        if not payloads:
+            return None
+        distinct = {canonical(p) for p in payloads}
+        if len(distinct) > 1:
+            raise SolanaAnchorError(
+                f"conflicting anchor memos inside one "
+                f"transaction {signature} from anchoring key "
+                f"{self.anchoring_pubkey_b58}; refusing "
+                "first-wins (audit A6)")
+        payload = payloads[0]
+        legacy = payload["format"] == LEGACY_ANCHOR_FORMAT
+        return {"seq": payload["seq"],
+                "checkpoint_hash": payload["checkpoint_hash"],
+                "signer_fingerprint":
+                    payload["signer_fingerprint"],
+                "tx_signature": signature,
+                "slot": slot, "block_time": block_time,
+                "cluster": self.cluster,
+                "cluster_source": self._cluster_source,
+                "genesis_hash": self._genesis_hash,
+                "anchor_format": payload["format"],
+                "cluster_binding": "legacy-unbound" if legacy
+                else "genesis-bound",
+                "status": "anchored",
+                "confirmation_status": "confirmed",
+                "anchoring_pubkey":
+                    self.anchoring_pubkey_b58}
 
     @staticmethod
     def _serialize_message(message, account_keys, instructions,
@@ -773,13 +1184,17 @@ class SolanaAnchorProvider:
             raise SolanaAnchorError(
                 "RPC getTransaction: malformed header/blockhash/"
                 "keys") from None
-        if any(type(v) is not int or v < 0 for v in (
+        if any(type(v) is not int or not 0 <= v <= 255 for v in (
                 num_sig, num_ro_signed, num_ro_unsigned)) \
                 or len(blockhash) != 32 \
                 or any(len(k) != 32 for k in keys):
             raise SolanaAnchorError(
                 "RPC getTransaction: malformed header/blockhash/"
                 "keys")
+        if len(keys) > 0xFFFF or len(instructions) > 0xFFFF:
+            raise SolanaAnchorError(
+                "RPC getTransaction: message too large to "
+                "re-serialize")
         out = bytearray([num_sig, num_ro_signed, num_ro_unsigned])
         out += _shortvec(len(keys))
         for key in keys:
@@ -794,6 +1209,7 @@ class SolanaAnchorProvider:
             accounts = instruction.get("accounts")
             data_b58 = instruction.get("data")
             if type(program_index) is not int \
+                    or not 0 <= program_index <= 255 \
                     or not isinstance(accounts, list) \
                     or not all(type(a) is int and 0 <= a < 256
                                for a in accounts) \
@@ -806,6 +1222,10 @@ class SolanaAnchorProvider:
                 raise SolanaAnchorError(
                     "RPC getTransaction: instruction data is not "
                     "base58") from None
+            if len(accounts) > 0xFFFF or len(data) > 0xFFFF:
+                raise SolanaAnchorError(
+                    "RPC getTransaction: instruction too large "
+                    "to re-serialize")
             out.append(program_index)
             out += _shortvec(len(accounts))
             out += bytes(accounts)

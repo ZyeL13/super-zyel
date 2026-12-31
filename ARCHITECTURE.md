@@ -233,29 +233,48 @@ Original data stays off-chain, encrypted, access-controlled.
    publication) and the Solana provider below.
 4. **Solana anchoring** (present, devnet-proven, mainnet not
    enabled). `solana_anchor.SolanaAnchorProvider` publishes the
-   checkpoint hash -- plus seq and signer fingerprint metadata,
-   nothing else -- as a memo transaction from a dedicated
-   anchoring key, stdlib-only (urllib JSON-RPC, hand-built legacy
-   transaction, existing Ed25519). Devnet is the default cluster;
-   a mainnet endpoint is refused without both an explicit
-   allow flag and an environment acknowledgement, and no shipped
-   CLI path enables mainnet. Publish is conflict-refusing and
-   idempotent, balance-checked before sending. Fetch pins the
-   anchoring pubkey (anyone can memo anything), parses memos
-   strictly, ignores wrong-signer/wrong-program memos, and
-   re-verifies the anchoring key's transaction signature locally
-   so a lying RPC cannot invent an anchor. `verify_bundle`
-   integration: an expected-but-absent or mismatching on-chain
-   anchor is FAIL, never plain PASS; a matching anchor from the
-   pinned pubkey is a trust anchor for a signed checkpoint. An
-   anchor proves existence of the hash by a slot and publication
-   by that key, never record truth or ledger completeness.
-   Fetch trusts the RPC endpoint's view of history unless
-   cross-checked; devnet history can reset, so a devnet anchor
-   is proof of mechanism, not a durable record. Anchoring-key
-   custody is the operator's (mode-0600 file outside the repo).
-   Checkpointing/anchoring cadence is still manual, not a
-   runtime schedule.
+   checkpoint hash -- plus seq, signer fingerprint, and cluster
+   genesis hash metadata, nothing else -- as a memo transaction
+   from a dedicated anchoring key, stdlib-only (urllib JSON-RPC,
+   hand-built legacy transaction, existing Ed25519). The v2
+   memo is genesis-bound; legacy v1 memos (the live devnet
+   seq-1 anchor) still fetch, labelled legacy-unbound, and
+   publish stays idempotent against them. Cluster identity
+   comes from the endpoint's own genesis hash, never its URL
+   (audit c1bbc1f A1): a mainnet genesis is refused without
+   both an explicit allow flag and an environment
+   acknowledgement, an unrecognised genesis publishes only
+   under an explicit operator declaration recorded
+   declared-not-verified, and no shipped CLI path enables
+   mainnet. Publish is conflict-refusing, idempotent, and
+   balance-checked before sending, and reports anchored only
+   after the transaction is observed confirmed -- before that
+   it is submitted-unconfirmed, and republishing reconciles
+   the pending submission before paying again (A2). Fetch pins
+   the anchoring pubkey (anyone can memo anything), paginates
+   the key's whole visible history with an explicit
+   search-incomplete failure at the bound (A3), trusts no
+   listing hint (A7), fails closed on conflicting memos inside
+   one transaction (A6), parses memos strictly, ignores
+   wrong-signer/wrong-program/other-cluster memos, and
+   re-verifies the anchoring key's transaction signature
+   locally so a lying RPC cannot invent an anchor.
+   `verify_bundle` integration (A4): anchored credit requires
+   a verifier-pinned anchoring pubkey AND a provider declaring
+   external publication; an unpinned, local-file, or
+   unidentified provider earns at most PASS-UNANCHORED and is
+   never described as on-chain. With a pin, an
+   expected-but-absent, mismatching, or unconfirmed anchor is
+   FAIL, never plain PASS; a matching confirmed anchor from
+   the pinned pubkey is a trust anchor for a signed checkpoint.
+   An anchor proves existence of the hash by a slot and
+   publication by that key, never record truth or ledger
+   completeness. Fetch trusts the RPC endpoint's view of
+   history unless cross-checked; devnet history can reset, so
+   a devnet anchor is proof of mechanism, not a durable
+   record. Anchoring-key custody is the operator's (mode-0600
+   file outside the repo). Checkpointing/anchoring cadence is
+   still manual, not a runtime schedule.
 5. **Decentralized agent network.** Cross-agent verification,
    reputation, dispute, and agent economy. Only meaningful once the
    earlier phases are used by people other than the builder.

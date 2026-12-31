@@ -14,15 +14,18 @@ from datetime import datetime, timezone
 import pytest
 
 from evidence_runtime.checkpoint import (
-    build_bundle, create_checkpoint, verify_bundle)
+    LocalFileAnchorProvider, build_bundle, create_checkpoint,
+    verify_bundle)
 from evidence_runtime.cli import main, run_anchor_demo
 from evidence_runtime.identity import IdentityRegistry, KeyPair
 from evidence_runtime.schema import GENESIS, canonical, sha256_hex
 from evidence_runtime.solana_anchor import (
-    DEVNET_RPC, MAINNET_RPC, MEMO_PROGRAM_ID, SolanaAnchorError,
-    SolanaAnchorProvider, anchor_memo, anchor_payload, b58decode,
-    b58encode, build_memo_message, build_signed_memo_transaction,
-    parse_anchor_memo)
+    DEVNET_GENESIS_HASH, DEVNET_RPC, LEGACY_ANCHOR_FORMAT,
+    MAINNET_GENESIS_HASH, MAINNET_RPC, MEMO_PROGRAM_ID,
+    SolanaAnchorError, SolanaAnchorProvider,
+    SolanaAnchorSearchIncomplete, anchor_memo, anchor_payload,
+    b58decode, b58encode, build_memo_message,
+    build_signed_memo_transaction, parse_anchor_memo)
 
 NOW = datetime.now(timezone.utc).isoformat()
 BLOCKHASH = bytes(range(32))
@@ -77,6 +80,19 @@ class FakeChain:
         self.slot = 1000
         self.airdrop_error = None
         self.sent = 0
+        self.genesis_hash = DEVNET_GENESIS_HASH
+        self.block_height = 1000
+        self.last_valid_block_height = 9999
+        # confirmed | never | processed (never confirms, height
+        # stays valid) -- audit A2 confirmation paths.
+        self.confirm_mode = "confirmed"
+        self.memo_hint_override = {}   # sig -> listing memo
+        self.err_listing_override = {}  # sig -> listing err
+        self._bh_counter = 0
+        self.dropped = set()   # sent in never mode: never lands
+        self.unconfirmed = set()  # processed: invisible until
+        # confirm_mode flips to confirmed
+        self._noise = 0
 
     # -- helpers for tests
     def fund(self, pubkey_b58, lamports=1_000_000_000):
@@ -87,6 +103,29 @@ class FakeChain:
         self.txs[parsed["signature"]] = parsed
         self.order.append(parsed["signature"])
         return parsed["signature"]
+
+    def inject_noise(self, address, count):
+        """Txs mentioning ``address`` (not as signer, no memo):
+        pagination filler for audit A3. Fetch must page past
+        them; none is an anchor."""
+        other = b58encode(b"\x05" * 32)
+        for _ in range(count):
+            self._noise += 1
+            sig = b58encode(
+                self._noise.to_bytes(8, "big") + b"\x06" * 56)
+            self.slot += 1
+            self.txs[sig] = {
+                "signature": sig, "signatures": [sig],
+                "message": {
+                    "header": {"numRequiredSignatures": 1,
+                               "numReadonlySignedAccounts": 0,
+                               "numReadonlyUnsignedAccounts": 1},
+                    "accountKeys": [other, address,
+                                    MEMO_PROGRAM_ID],
+                    "recentBlockhash": b58encode(BLOCKHASH),
+                    "instructions": []},
+                "slot": self.slot, "blockTime": 1_700_000_000}
+            self.order.append(sig)
 
     def _parse_tx(self, tx_bytes):
         count, off = _read_shortvec(tx_bytes, 0)
@@ -140,13 +179,41 @@ class FakeChain:
                 "result": result}
 
     def _dispatch(self, method, params):
+        if method == "getGenesisHash":
+            return self.genesis_hash
+        if method == "getBlockHeight":
+            return self.block_height
+        if method == "getSignatureStatuses":
+            out = []
+            for sig in params[0]:
+                if self.confirm_mode == "never" \
+                        or sig in self.dropped \
+                        or sig not in self.txs:
+                    out.append(None)
+                elif self.confirm_mode == "processed":
+                    out.append({"slot": self.txs[sig]["slot"],
+                                "confirmations": None, "err": None,
+                                "confirmationStatus": "processed"})
+                elif self.confirm_mode == "failed":
+                    out.append({"slot": self.txs[sig]["slot"],
+                                "confirmations": None,
+                                "err": {"InstructionError": [0, "x"]},
+                                "confirmationStatus": "confirmed"})
+                else:
+                    out.append({"slot": self.txs[sig]["slot"],
+                                "confirmations": None, "err": None,
+                                "confirmationStatus": "confirmed"})
+            return {"context": {"slot": self.slot}, "value": out}
         if method == "getBalance":
             return {"context": {"slot": self.slot},
                     "value": self.balances.get(params[0], 0)}
         if method == "getLatestBlockhash":
+            self._bh_counter += 1
             return {"context": {"slot": self.slot},
-                    "value": {"blockhash": b58encode(BLOCKHASH),
-                              "lastValidBlockHeight": 9999}}
+                    "value": {"blockhash": b58encode(
+                                  bytes([self._bh_counter]) * 32),
+                              "lastValidBlockHeight":
+                                  self.last_valid_block_height}}
         if method == "requestAirdrop":
             if self.airdrop_error:
                 return {"__error__": self.airdrop_error}
@@ -157,6 +224,10 @@ class FakeChain:
             self.sent += 1
             tx_bytes = base64.b64decode(params[0])
             sig = self.inject(tx_bytes)
+            if self.confirm_mode == "never":
+                self.dropped.add(sig)
+            elif self.confirm_mode == "processed":
+                self.unconfirmed.add(sig)
             fee_payer = self.txs[sig]["message"]["accountKeys"][0]
             self.balances[fee_payer] = \
                 self.balances.get(fee_payer, 0) - 5000
@@ -164,7 +235,17 @@ class FakeChain:
         if method == "getSignaturesForAddress":
             address, opts = params[0], params[1]
             entries = []
+            before = opts.get("before")
+            started = before is None
             for sig in reversed(self.order):
+                if not started:
+                    if sig == before:
+                        started = True
+                    continue
+                if sig in self.dropped or (
+                        sig in self.unconfirmed
+                        and self.confirm_mode != "confirmed"):
+                    continue
                 tx = self.txs[sig]
                 if address not in tx["message"]["accountKeys"]:
                     continue
@@ -176,15 +257,22 @@ class FakeChain:
                         text = b58decode(
                             instr["data"]).decode("utf-8", "replace")
                         memo = f"[{len(text)}] {text}"
+                if sig in self.memo_hint_override:
+                    memo = self.memo_hint_override[sig]
                 entries.append({
                     "signature": sig, "slot": tx["slot"],
-                    "err": None, "memo": memo,
+                    "err": self.err_listing_override.get(sig),
+                    "memo": memo,
                     "blockTime": tx["blockTime"],
                     "confirmationStatus": "confirmed"})
                 if len(entries) >= opts.get("limit", 1000):
                     break
             return entries
         if method == "getTransaction":
+            if params[0] in self.dropped or (
+                    params[0] in self.unconfirmed
+                    and self.confirm_mode != "confirmed"):
+                return None
             tx = self.txs.get(params[0])
             if tx is None:
                 return None
@@ -210,6 +298,7 @@ def anchor_key(chain):
 
 
 def provider(chain, keypair=None, **kw):
+    kw.setdefault("sleep", lambda _s: None)
     return SolanaAnchorProvider(keypair, transport=chain, **kw)
 
 
@@ -232,33 +321,49 @@ def test_b58_vectors():
 # --------------------------------------------------------- memo payload
 def test_memo_payload_roundtrip_and_strictness(checkpoint):
     cp, _, signer = checkpoint
-    payload = anchor_payload(cp)
+    payload = anchor_payload(cp, DEVNET_GENESIS_HASH)
     assert payload == {
-        "format": "super-zyel/anchor v1", "seq": 1,
+        "format": "super-zyel/anchor v2", "seq": 1,
         "checkpoint_hash": cp["hash"],
-        "signer_fingerprint": signer.fingerprint}
-    memo = anchor_memo(cp)
+        "signer_fingerprint": signer.fingerprint,
+        "genesis_hash": DEVNET_GENESIS_HASH}
+    memo = anchor_memo(cp, DEVNET_GENESIS_HASH)
     assert parse_anchor_memo(memo) == payload
     # Nothing but hash/metadata on-chain: no store content.
     assert "receipts" not in memo and "claim" not in memo
+    # Legacy v1 (no cluster binding) still parses, labelled by
+    # callers; v1 with a genesis field / v2 without one do not.
+    legacy = {"format": LEGACY_ANCHOR_FORMAT, "seq": 1,
+              "checkpoint_hash": cp["hash"],
+              "signer_fingerprint": signer.fingerprint}
+    assert parse_anchor_memo(canonical(legacy)) == legacy
+    assert parse_anchor_memo(canonical(
+        {**legacy, "genesis_hash": DEVNET_GENESIS_HASH})) is None
+    no_genesis = {k: v for k, v in payload.items()
+                  if k != "genesis_hash"}
+    assert parse_anchor_memo(canonical(no_genesis)) is None
+    assert parse_anchor_memo(canonical(
+        {**payload, "genesis_hash": "not-base58!!"})) is None
     # Non-canonical spacing, extra fields, wrong format, bool
     # seq: all not anchors.
     assert parse_anchor_memo(memo.replace(":", ": ")) is None
     assert parse_anchor_memo(canonical(
         {**payload, "extra": 1})) is None
     assert parse_anchor_memo(canonical(
-        {**payload, "format": "super-zyel/anchor v2"})) is None
+        {**payload, "format": "super-zyel/anchor v3"})) is None
     assert parse_anchor_memo(canonical(
         {**payload, "seq": True})) is None
     assert parse_anchor_memo("hello") is None
     assert parse_anchor_memo(None) is None
+    with pytest.raises(SolanaAnchorError):
+        anchor_payload(cp, "bogus")
 
 
 # ---------------------------------------------------- tx serialization
 def test_memo_transaction_serialization_and_signature(checkpoint):
     cp, _, _ = checkpoint
     keypair = KeyPair.generate()
-    memo = anchor_memo(cp)
+    memo = anchor_memo(cp, DEVNET_GENESIS_HASH)
     message = build_memo_message(
         keypair.public_key, BLOCKHASH, memo)
     assert message[0:3] == bytes([1, 0, 1])       # header
@@ -278,23 +383,76 @@ def test_memo_transaction_serialization_and_signature(checkpoint):
 # ------------------------------------------------------- safety rails
 def test_mainnet_refused_without_double_acknowledgement(chain,
                                                          monkeypatch):
+    # A1: identity comes from the endpoint genesis hash, so a
+    # mainnet genesis is refused whatever the URL says -- here
+    # the URL is the devnet default and still refused.
+    chain.genesis_hash = MAINNET_GENESIS_HASH
     keypair = KeyPair.generate()
     monkeypatch.delenv("SUPER_ZYEL_ALLOW_MAINNET", raising=False)
-    with pytest.raises(SolanaAnchorError, match="mainnet"):
-        SolanaAnchorProvider(keypair, rpc_url=MAINNET_RPC,
-                             transport=chain)
-    with pytest.raises(SolanaAnchorError, match="mainnet"):
-        SolanaAnchorProvider(keypair, rpc_url=MAINNET_RPC,
-                             allow_mainnet=True, transport=chain)
+    for kw in ({}, {"allow_mainnet": True}):
+        prov = provider(chain, keypair, **kw)
+        assert prov.cluster == "unidentified"  # URL labels nothing
+        with pytest.raises(SolanaAnchorError, match="mainnet"):
+            prov.identify_cluster()
     monkeypatch.setenv("SUPER_ZYEL_ALLOW_MAINNET", "1")
     with pytest.raises(SolanaAnchorError, match="mainnet"):
-        SolanaAnchorProvider(keypair, rpc_url=MAINNET_RPC,
-                             transport=chain)
-    ok = SolanaAnchorProvider(keypair, rpc_url=MAINNET_RPC,
-                              allow_mainnet=True, transport=chain)
-    assert ok.cluster == "mainnet-beta"  # labelled, never silent
+        provider(chain, keypair).identify_cluster()
+    ok = provider(chain, keypair, allow_mainnet=True)
+    assert ok.identify_cluster() == "mainnet-beta"
+    assert ok.cluster_source == "genesis-hash"
     with pytest.raises(SolanaAnchorError, match="airdrop"):
         ok.request_airdrop()
+
+
+def test_cluster_identity_never_from_url(chain, anchor_key,
+                                         checkpoint):
+    cp, _, _ = checkpoint
+    # Generic endpoint + userinfo trick (audit A1 triggers):
+    # genesis says devnet, so devnet it is -- the URL substring
+    # neither grants nor blocks anything.
+    for url in ("https://rpc.ankr.com/solana",
+                "https://api.devnet.solana.com@rpc.ankr.com/solana",
+                "https://solana-rpc.publicnode.com",
+                MAINNET_RPC):
+        prov = provider(chain, anchor_key, rpc_url=url)
+        assert prov.cluster == "unidentified"
+        assert prov.identify_cluster() == "devnet"
+        assert prov.cluster_source == "genesis-hash"
+    # Declared cluster contradicting a recognised genesis:
+    # refused, never mislabelled.
+    prov = provider(chain, anchor_key, declared_cluster="testnet")
+    with pytest.raises(SolanaAnchorError, match="contradicts"):
+        prov.identify_cluster()
+    # Endpoint switching genesis mid-session: fetch re-asks and
+    # refuses rather than crediting across the switch.
+    prov = provider(chain, anchor_key)
+    assert prov.identify_cluster() == "devnet"
+    chain.genesis_hash = MAINNET_GENESIS_HASH
+    with pytest.raises(SolanaAnchorError, match="changed"):
+        prov.fetch_record(1)
+
+
+def test_unknown_genesis_publish_refused_unless_declared(
+        chain, anchor_key, checkpoint):
+    cp, _, _ = checkpoint
+    chain.genesis_hash = b58encode(b"\x09" * 32)  # custom chain
+    prov = provider(chain, anchor_key,
+                    rpc_url="https://rpc.example.com/devnet")
+    assert prov.identify_cluster() == "custom-unidentified"
+    with pytest.raises(SolanaAnchorError, match="unidentified"):
+        prov.publish_record(cp)
+    assert chain.sent == 0  # refused before any fee
+    # Explicit operator declaration: publish proceeds, recorded
+    # declared-not-verified in the record, never upgraded.
+    declared = provider(chain, anchor_key,
+                        declared_cluster="devnet")
+    record = declared.publish_record(cp)
+    assert record["status"] == "anchored"
+    assert record["cluster"] == "devnet"
+    assert record["cluster_source"] == "declared-not-verified"
+    assert record["genesis_hash"] == chain.genesis_hash
+    fetched = declared.fetch_record(1)
+    assert fetched["cluster_source"] == "declared-not-verified"
 
 
 def test_provider_requires_pinned_pubkey(chain):
@@ -308,7 +466,8 @@ def test_provider_requires_pinned_pubkey(chain):
     fetch_only = SolanaAnchorProvider(
         anchoring_pubkey=b58encode(keypair.public_key),
         transport=chain)
-    assert fetch_only.cluster == "devnet"
+    assert fetch_only.cluster == "unidentified"
+    assert fetch_only.identify_cluster() == "devnet"
     assert fetch_only.rpc_url == DEVNET_RPC
 
 
@@ -396,7 +555,7 @@ def test_wrong_program_memo_ignored(chain, anchor_key, checkpoint):
     cp, _, _ = checkpoint
     # Hand-build a tx signed by the anchoring key whose
     # instruction targets a different program with anchor data.
-    memo = anchor_memo(cp)
+    memo = anchor_memo(cp, DEVNET_GENESIS_HASH)
     other_program = b"\x02" * 32
     from evidence_runtime.solana_anchor import _shortvec
     memo_bytes = memo.encode()
@@ -461,7 +620,7 @@ def test_conflicting_onchain_anchors_fail_closed(
     # (injected directly, bypassing publish's conflict check).
     other = _other_checkpoint(cp, signer)
     tx = build_signed_memo_transaction(
-        anchor_key, BLOCKHASH, anchor_memo(other))
+        anchor_key, BLOCKHASH, anchor_memo(other, DEVNET_GENESIS_HASH))
     chain.inject(tx)
     with pytest.raises(SolanaAnchorError, match="conflicting"):
         prov.fetch_record(1)
@@ -505,6 +664,292 @@ def test_verify_bundle_against_onchain_anchor(
         build_bundle(other, other_stores), require_signed=True,
         anchor_provider=prov, expected_anchoring_pubkey=pubkey)
     assert result["status"] == "FAIL"
+
+
+
+
+# ------------------------------------------- audit c1bbc1f A2-A8
+def test_publish_unconfirmed_labelled_and_reconciled(
+        chain, anchor_key, checkpoint):
+    # A2: submitted != anchored. Status never confirms and
+    # blockhash validity has not expired: record is labelled
+    # submitted-unconfirmed, publish() refuses success, and a
+    # republish reconciles without a second fee.
+    cp, _, _ = checkpoint
+    chain.confirm_mode = "processed"
+    prov = provider(chain, anchor_key, confirm_attempts=2)
+    record = prov.publish_record(cp)
+    assert record["status"] == "submitted-unconfirmed"
+    assert record["slot"] is None
+    assert chain.sent == 1
+    with pytest.raises(SolanaAnchorError, match="unconfirmed"):
+        prov.publish(cp)
+    assert chain.sent == 1  # reconciled, no second fee
+    # Once it confirms, republish reports anchored, still 1 fee.
+    chain.confirm_mode = "confirmed"
+    record = prov.publish_record(cp)
+    assert record["status"] == "anchored"
+    assert record["slot"] is not None
+    assert chain.sent == 1
+
+
+def test_publish_expired_unconfirmed_resubmits_once(
+        chain, anchor_key, checkpoint):
+    # A2 sibling: validity expired while unconfirmed -> the
+    # submission can no longer land; republish reconciles
+    # (status + height) and only then pays again.
+    cp, _, _ = checkpoint
+    chain.confirm_mode = "never"
+    chain.last_valid_block_height = 1000
+    chain.block_height = 1001  # already past validity
+    prov = provider(chain, anchor_key, confirm_attempts=2)
+    record = prov.publish_record(cp)
+    assert record["status"] == "submitted-unconfirmed"
+    assert chain.sent == 1
+    chain.confirm_mode = "confirmed"
+    chain.last_valid_block_height = 9999
+    record = prov.publish_record(cp)
+    assert record["status"] == "anchored"
+    assert chain.sent == 2  # exactly one resubmission
+
+
+def test_publish_failed_tx_raises(chain, anchor_key, checkpoint):
+    cp, _, _ = checkpoint
+    chain.confirm_mode = "failed"
+    prov = provider(chain, anchor_key, confirm_attempts=2)
+    with pytest.raises(SolanaAnchorError, match="failed"):
+        prov.publish_record(cp)
+
+
+def test_fetch_paginates_past_1000_signatures(
+        chain, anchor_key, checkpoint):
+    # A3: anchor older than one page is still found, and the
+    # conflict check sees it too.
+    cp, _, signer = checkpoint
+    prov = provider(chain, anchor_key)
+    prov.publish_record(cp)
+    chain.inject_noise(prov.anchoring_pubkey_b58, 1001)
+    fetched = prov.fetch_record(1)
+    assert fetched["checkpoint_hash"] == cp["hash"]
+    other = _other_checkpoint(cp, signer)
+    with pytest.raises(SolanaAnchorError, match="conflicting"):
+        prov.publish_record(other)
+    assert chain.sent == 1
+    # Idempotence also survives paging.
+    assert prov.publish(cp) == cp["hash"]
+    assert chain.sent == 1
+
+
+def test_fetch_search_incomplete_is_explicit(
+        chain, anchor_key, checkpoint):
+    # A3: bounded search that cannot exhaust history raises
+    # search-incomplete, never silent None-as-absent; publish
+    # refuses before spending a fee.
+    cp, _, _ = checkpoint
+    prov = provider(chain, anchor_key)
+    chain.inject_noise(prov.anchoring_pubkey_b58, 10)
+    with pytest.raises(SolanaAnchorSearchIncomplete,
+                       match="incomplete"):
+        prov.fetch_record(1, search_limit=3,
+                          max_search_signatures=5)
+    bounded = provider(chain, anchor_key, max_search_signatures=5)
+    with pytest.raises(SolanaAnchorSearchIncomplete):
+        bounded.publish_record(cp)
+    assert chain.sent == 0
+
+
+def test_verify_bundle_unpinned_provider_no_credit(
+        chain, anchor_key, checkpoint, tmp_path):
+    # A4: local file and duck-typed providers, and even a real
+    # Solana provider, earn no anchored credit without a pin.
+    cp, stores, signer = checkpoint
+    bundle = build_bundle(cp, stores)
+    local = LocalFileAnchorProvider(tmp_path / "anchors.jsonl")
+    local.publish(cp)
+    result = verify_bundle(bundle, require_signed=True,
+                           anchor_provider=local)
+    assert result["status"] == "PASS-UNANCHORED"
+    assert result["anchored"] is False
+    details = " ".join(c["detail"] for c in result["checks"])
+    assert "local file is not external publication" in details
+    assert "on-chain anchor matches" not in details
+
+    class Duck:
+        anchoring_pubkey_b58 = "DuckPubkey111111111111111111111111111"
+
+        def fetch_record(self, seq):
+            return {"seq": seq, "checkpoint_hash": cp["hash"],
+                    "signer_fingerprint": signer.fingerprint,
+                    "anchoring_pubkey": self.anchoring_pubkey_b58,
+                    "cluster": None, "tx_signature": None,
+                    "slot": None}
+
+    result = verify_bundle(bundle, require_signed=True,
+                           anchor_provider=Duck())
+    assert result["status"] == "PASS-UNANCHORED"
+    assert result["anchored"] is False
+    # Pinned but provider does not declare external
+    # publication: FAIL, never on-chain wording.
+    result = verify_bundle(
+        bundle, require_signed=True, anchor_provider=Duck(),
+        expected_anchoring_pubkey=Duck.anchoring_pubkey_b58)
+    assert result["status"] == "FAIL"
+    # Real Solana provider without pin: also no credit.
+    prov = provider(chain, anchor_key)
+    prov.publish_record(cp)
+    result = verify_bundle(bundle, require_signed=True,
+                           anchor_provider=prov)
+    assert result["status"] == "PASS-UNANCHORED"
+    assert result["anchored"] is False
+
+
+def test_legacy_v1_anchor_fetchable_and_idempotent(
+        chain, anchor_key, checkpoint):
+    # A5: the existing devnet seq-1 v1 memo shape still
+    # fetches, labelled legacy-unbound, and publish does not
+    # pay for a v2 replacement.
+    cp, stores, signer = checkpoint
+    legacy_memo = canonical({
+        "format": LEGACY_ANCHOR_FORMAT, "seq": 1,
+        "checkpoint_hash": cp["hash"],
+        "signer_fingerprint": signer.fingerprint})
+    chain.inject(build_signed_memo_transaction(
+        anchor_key, BLOCKHASH, legacy_memo))
+    prov = provider(chain, anchor_key)
+    fetched = prov.fetch_record(1)
+    assert fetched["checkpoint_hash"] == cp["hash"]
+    assert fetched["cluster_binding"] == "legacy-unbound"
+    assert fetched["anchor_format"] == LEGACY_ANCHOR_FORMAT
+    record = prov.publish_record(cp)
+    assert record["already_anchored"] is True
+    assert record["cluster_binding"] == "legacy-unbound"
+    assert chain.sent == 0
+    # Bundle verify credits it with the legacy label stated.
+    result = verify_bundle(
+        build_bundle(cp, stores), require_signed=True,
+        anchor_provider=prov,
+        expected_anchoring_pubkey=prov.anchoring_pubkey_b58)
+    assert result["status"] == "PASS", result["checks"]
+    details = " ".join(c["detail"] for c in result["checks"])
+    assert "legacy v1 memo" in details
+
+
+def test_v2_anchor_bound_to_other_cluster_not_credited(
+        chain, anchor_key, checkpoint):
+    # A5: a v2 memo bound to mainnet genesis, signed by the
+    # anchoring key, is not an anchor on devnet.
+    cp, _, _ = checkpoint
+    chain.inject(build_signed_memo_transaction(
+        anchor_key, BLOCKHASH,
+        anchor_memo(cp, MAINNET_GENESIS_HASH)))
+    prov = provider(chain, anchor_key)
+    assert prov.fetch_record(1) is None
+
+
+def _two_memo_tx(keypair, memos):
+    from evidence_runtime.solana_anchor import _shortvec
+    instructions = b""
+    for memo in memos:
+        data = memo.encode()
+        instructions += (bytes([1]) + _shortvec(1) + bytes([0])
+                         + _shortvec(len(data)) + data)
+    message = (bytes([1, 0, 1]) + _shortvec(2)
+               + keypair.public_key + b58decode(MEMO_PROGRAM_ID)
+               + BLOCKHASH + _shortvec(len(memos)) + instructions)
+    return bytes([1]) + keypair.sign(message) + message
+
+
+def test_intra_tx_conflicting_memos_fail(chain, anchor_key,
+                                         checkpoint):
+    # A6: two conflicting anchor memos in one tx fail closed,
+    # never first-wins. Identical duplicates are one anchor.
+    cp, _, signer = checkpoint
+    other = _other_checkpoint(cp, signer)
+    chain.inject(_two_memo_tx(anchor_key, [
+        anchor_memo(cp, DEVNET_GENESIS_HASH),
+        anchor_memo(other, DEVNET_GENESIS_HASH)]))
+    prov = provider(chain, anchor_key)
+    with pytest.raises(SolanaAnchorError, match="conflicting"):
+        prov.fetch_record(1)
+
+
+def test_intra_tx_identical_memos_one_anchor(chain, anchor_key,
+                                             checkpoint):
+    cp, _, _ = checkpoint
+    memo = anchor_memo(cp, DEVNET_GENESIS_HASH)
+    chain.inject(_two_memo_tx(anchor_key, [memo, memo]))
+    prov = provider(chain, anchor_key)
+    assert prov.fetch(1) == cp["hash"]
+
+
+def test_lying_listing_hint_cannot_hide_anchor(
+        chain, anchor_key, checkpoint):
+    # A7: memo hint and err in the signature listing are
+    # RPC-asserted; neither may hide a real anchor.
+    cp, _, _ = checkpoint
+    prov = provider(chain, anchor_key)
+    record = prov.publish_record(cp)
+    sig = record["tx_signature"]
+    chain.memo_hint_override[sig] = "[5] hello"
+    chain.err_listing_override[sig] = {"InstructionError": [0, "x"]}
+    assert prov.fetch(1) == cp["hash"]
+
+
+def test_malformed_rpc_uniform_error_type(chain, anchor_key,
+                                          checkpoint):
+    # A8: every malformed-RPC path raises SolanaAnchorError.
+    cp, _, _ = checkpoint
+
+    def wrap(fn):
+        def transport(url, payload):
+            if payload["method"] == "getGenesisHash":
+                return {"jsonrpc": "2.0", "id": payload["id"],
+                        "result": DEVNET_GENESIS_HASH}
+            return fn(url, payload)
+        return transport
+
+    cases = [
+        # transport raising raw errors
+        lambda url, payload: (_ for _ in ()).throw(
+            ValueError("raw boom")),
+        # genesis malformed
+        lambda url, payload: {"jsonrpc": "2.0",
+                              "id": payload["id"],
+                              "result": {"not": "a hash"}},
+        # signature listing entry malformed
+        wrap(lambda url, payload: {"jsonrpc": "2.0",
+                                   "id": payload["id"],
+                                   "result": [{"signature": 42}]}),
+        # getTransaction meta malformed
+        wrap(lambda url, payload: {
+            "jsonrpc": "2.0", "id": payload["id"],
+            "result": ([{"signature": b58encode(b"\x01" * 64),
+                         "slot": 1, "err": None, "memo": None}]
+                       if payload["method"]
+                       == "getSignaturesForAddress" else
+                       {"slot": 1, "blockTime": 1, "meta": "x",
+                        "transaction": {}})}),
+        # getSignatureStatuses malformed (publish path)
+        wrap(lambda url, payload: {
+            "jsonrpc": "2.0", "id": payload["id"],
+            "result": ({"context": {"slot": 1},
+                        "value": "lots"}
+                       if payload["method"]
+                       == "getSignatureStatuses" else
+                       chain(url, payload)["result"])}),
+    ]
+    for transport in cases[:-1]:
+        prov = SolanaAnchorProvider(
+            anchor_key, transport=transport,
+            sleep=lambda _s: None)
+        with pytest.raises(SolanaAnchorError):
+            prov.fetch_record(1)
+    # Publish-path status malformation also uniform.
+    prov = SolanaAnchorProvider(anchor_key, transport=cases[-1],
+                                sleep=lambda _s: None)
+    chain.fund(prov.anchoring_pubkey_b58)
+    with pytest.raises(SolanaAnchorError):
+        prov.publish_record(cp)
 
 
 # ------------------------------------------------------------------ CLI

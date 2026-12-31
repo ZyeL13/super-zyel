@@ -787,8 +787,12 @@ def run_anchor_demo(out=print, *, key_path: str | None = None,
         provider = SolanaAnchorProvider(
             keypair, rpc_url=rpc_url, transport=transport)
         cp, stores, signer = _anchor_demo_checkpoint()
+        # Cluster identity from the endpoint's genesis hash,
+        # never from the URL (audit A1).
+        cluster = provider.identify_cluster()
         out(f"[1] anchoring key {provider.anchoring_pubkey_b58} "
-            f"on {provider.cluster} via {rpc_url}"
+            f"on {cluster} ({provider.cluster_source}, genesis "
+            f"{provider.genesis_hash[:16]}...) via {rpc_url}"
             + (" (scratch keypair)" if scratch_key else ""))
         balance = provider.balance_lamports()
         out(f"    balance: {balance} lamports")
@@ -806,11 +810,25 @@ def run_anchor_demo(out=print, *, key_path: str | None = None,
                 MIN_ANCHOR_BALANCE_LAMPORTS)
             out(f"    balance after airdrop: {balance} lamports")
         record = provider.publish_record(cp)
+        if record["status"] != "anchored":
+            out(f"anchor-demo: FAIL (anchor submitted but "
+                f"unconfirmed on {provider.cluster}: tx "
+                f"{record['tx_signature']}; not claiming "
+                "anchored -- re-run to reconcile before paying "
+                "again)")
+            out(f"    {provider.explorer_url(record['tx_signature'])}")
+            return 1
         out(f"[2] checkpoint seq {cp['seq']} hash "
             f"{cp['hash'][:16]}... anchored on "
             f"{provider.cluster}: tx {record['tx_signature']}"
-            + (" (already anchored, idempotent)"
-               if record.get("already_anchored") else ""))
+            + (" (already anchored, idempotent"
+               + (", legacy v1 memo, cluster binding "
+                  "legacy-unbound"
+                  if record.get("cluster_binding")
+                  == "legacy-unbound" else "")
+               + ")"
+               if record.get("already_anchored") else
+               f" (confirmed, slot {record.get('slot')})"))
         out(f"    {provider.explorer_url(record['tx_signature'])}")
         fetched = None
         for _ in range(15):

@@ -15,12 +15,11 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from ._store_lock import atomic_write, store_lock
 from .eval_runner import (MAX_CONTENT_CHARS, RUNNER_ID, RUNNER_VERSION,
                           EvalSuiteError, parse_suite, pass_rates,
                           score_suite)
@@ -35,32 +34,10 @@ MIN_EVAL_N = 5  # an eval on fewer samples proves nothing
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    """Write via an O_EXCL temp file in the same directory + replace.
-
-    Predictable temp names (``x.tmp``) let a planted symlink redirect
-    the write outside the skills root; an O_EXCL temp created by
-    tempfile cannot be pre-planted, and a symlinked target is refused
-    outright. The temp is cleaned up on any failure."""
-    if path.is_symlink():
-        raise ValueError(f"refusing to write through symlink: {path}")
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
-                                    prefix=".tmp-", suffix=".part")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if path.is_symlink():
-            raise ValueError(f"refusing to write through symlink: {path}")
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+# Re-exported for existing importers; the implementation lives in
+# _store_lock alongside the cross-process store lock every
+# whole-file writer must hold across read-modify-write.
+_atomic_write = atomic_write
 
 
 @dataclass
@@ -99,6 +76,10 @@ class SkillRegistry:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self.entries: dict[str, SkillEntry] = {}
+        # Snapshot of entries as last loaded/saved: the merge base
+        # that lets save() tell our changes from a concurrent
+        # writer's instead of clobbering theirs.
+        self._base: dict[str, dict] = {}
         self.load()
 
     @property
@@ -137,11 +118,40 @@ class SkillRegistry:
             raise ValueError("registry.json must not be a symlink")
 
     def load(self) -> None:
+        self._adopt_entries(self._read_entries())
+
+    def _adopt_entries(self, new_entries: dict) -> None:
+        # Preserve entry object identity for names that already
+        # exist: callers (cycle rollback, apply) hold entry refs
+        # across a reload and must see refreshed fields on the
+        # same object, not a stale orphan.
+        adopted = {}
+        for name, entry in new_entries.items():
+            existing = self.entries.get(name)
+            if existing is not None:
+                existing.version = entry.version
+                existing.path = entry.path
+                existing.sha256 = entry.sha256
+                existing.provenance = entry.provenance
+                existing.status = entry.status
+                existing.eval_path = entry.eval_path
+                existing.eval_sha256 = entry.eval_sha256
+                adopted[name] = existing
+            else:
+                adopted[name] = entry
+        self.entries = adopted
+        self._base = {name: entry.to_dict()
+                      for name, entry in adopted.items()}
+
+    def _read_entries(self) -> dict[str, SkillEntry]:
         self._guard_registry_file()
         try:
             data = strict_json(self.registry_path.read_bytes())
         except (ValueError, UnicodeDecodeError) as exc:
             raise ValueError(f"malformed registry.json: {exc}") from exc
+        return self._validate_entries(data)
+
+    def _validate_entries(self, data) -> dict[str, SkillEntry]:
         if not isinstance(data, dict) or not isinstance(
                 data.get("skills"), list):
             raise ValueError("registry.json needs a skills list")
@@ -202,14 +212,57 @@ class SkillRegistry:
                         f"duplicate registry path: {entry.eval_path}")
                 seen_paths[eval_resolved] = entry.name
             entries[entry.name] = entry
-        self.entries = entries
+        return entries
 
     def save(self) -> None:
-        self._guard_registry_file()
-        data = {"skills": [self.entries[k].to_dict()
-                           for k in sorted(self.entries)]}
-        _atomic_write(self.registry_path,
-                      (json.dumps(data, indent=2) + "\n").encode())
+        """Persist entries under the cross-process store lock,
+        three-way merging against the on-disk registry: entries
+        only we changed take our version, entries only a
+        concurrent writer changed keep theirs, entries both
+        changed differently fail loudly with nothing written --
+        never a silent whole-file clobber (audit C2 class)."""
+        with store_lock(self.registry_path,
+                        label="skills registry"):
+            self._guard_registry_file()
+            if not self.registry_path.exists() and self._base:
+                raise ValueError(
+                    "skills registry.json was deleted since load; "
+                    "refusing to recreate it from a stale snapshot")
+            disk = self._read_entries() \
+                if self.registry_path.exists() else {}
+            merged: dict[str, SkillEntry] = {}
+            conflicts = []
+            names = set(self._base) | set(self.entries) | set(disk)
+            for name in sorted(names):
+                base = self._base.get(name)
+                ours = self.entries.get(name)
+                theirs = disk.get(name)
+                ours_dict = ours.to_dict() if ours else None
+                theirs_dict = theirs.to_dict() if theirs else None
+                if ours_dict == base:
+                    chosen = theirs
+                elif theirs_dict == base or ours_dict == theirs_dict:
+                    chosen = ours
+                else:
+                    conflicts.append(name)
+                    continue
+                if chosen is not None:
+                    merged[name] = chosen
+            if conflicts:
+                raise ValueError(
+                    "skills registry changed on disk for "
+                    f"{conflicts} since load, and this instance "
+                    "changed the same entries; refusing to "
+                    "clobber either side -- reload and retry")
+            data = {"skills": [merged[k].to_dict()
+                               for k in sorted(merged)]}
+            # Validate the merged registry (duplicate paths,
+            # malformed entries) before writing anything.
+            validated = self._validate_entries(data)
+            _atomic_write(self.registry_path,
+                          (json.dumps(data, indent=2)
+                           + "\n").encode())
+            self._adopt_entries(validated)
 
     def get(self, name) -> SkillEntry | None:
         if not isinstance(name, str):
@@ -592,6 +645,29 @@ def apply_proposal(registry: SkillRegistry,
                    ledger: ReceiptLedger,
                    *, human_approved: bool = False,
                    recorded_at: str | None = None) -> Receipt:
+    if type(human_approved) is not bool or human_approved is not True:
+        raise PermissionError(
+            "skill patches are never auto-applied; explicit human "
+            "approval (exactly True) is required")
+    with store_lock(registry.registry_path,
+                    label="skills registry"):
+        # Refresh under the lock: a concurrent apply's landed
+        # version/hash is the base the fresh evaluation must see,
+        # so drift is refused instead of overwritten.
+        registry.load()
+        return _apply_proposal_locked(
+            registry, proposal, verdict, ledger,
+            human_approved=human_approved,
+            recorded_at=recorded_at)
+
+
+def _apply_proposal_locked(registry: SkillRegistry,
+                           proposal: SkillPatchProposal,
+                           verdict: Verdict,
+                           ledger: ReceiptLedger,
+                           *, human_approved: bool = False,
+                           recorded_at: str | None = None
+                           ) -> Receipt:
     """Apply an ACCEPTED proposal. The caller-supplied verdict is
     never trusted: the proposal is re-evaluated here through the
     gate, the fresh verdict must be ACCEPTED, and the caller's
@@ -654,17 +730,28 @@ def apply_proposal(registry: SkillRegistry,
         registry.save()
         return ledger.append(fresh, recorded_at=recorded_at)
     except BaseException:
-        # Roll back: no applied-without-receipt, no receipt-without-apply.
+        # Roll back: no applied-without-receipt, no
+        # receipt-without-apply. Runs under the registry store
+        # lock, so restoring whole files cannot clobber a
+        # lock-respecting concurrent writer. Only a receipt this
+        # apply itself added is truncated; receipts a path-backed
+        # ledger adopted from a concurrent writer stay.
         try:
             receipts = getattr(ledger, "receipts", None)
-            if receipts is not None:
+            if receipts is not None and \
+                    len(receipts) == receipts_before + 1:
                 del receipts[receipts_before:]
+                provenance = getattr(ledger, "_provenance", None)
+                if provenance is not None and \
+                        len(provenance) > receipts_before:
+                    del provenance[receipts_before:]
         except Exception:
             pass
         entry.version, entry.sha256 = old_version, old_sha
         try:
             _atomic_write(path, old_bytes)
             _atomic_write(registry.registry_path, old_registry_bytes)
+            registry.load()
         except Exception:
             pass
         raise

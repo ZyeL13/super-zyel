@@ -80,17 +80,19 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from ._store_lock import atomic_write as _atomic_write
+from ._store_lock import store_lock
 from .gate import (ANY_EVIDENCE_CLAIM_TYPES,
                    CANONICAL_REQUIRED_EVIDENCE,
                    RECOGNISED_EVIDENCE_KINDS, evaluate, strict_json)
 from .ledger import ReceiptLedger
 from .schema import (GENESIS, Action, Claim, EvidenceRef, Outcome,
                      Receipt, Verdict, canonical, now_iso, sha256_hex)
-from .self_improve import _atomic_write
 
 COMPLETION_CLAIM_TYPE = "plan_completed"
 # Step claim types the gate can judge standalone. skill_improvement
@@ -535,6 +537,11 @@ class Planner:
         self.path: Path | None = None
         self._events: list[dict] = []
         self.ledger = ReceiptLedger()
+        # Serialises mutations on this instance; the cross-process
+        # store lock (held across refresh + derive + save in every
+        # mutator) serialises writers across instances/processes
+        # so whole-file rewrites never clobber (audit C2 class).
+        self._lock = threading.RLock()
         if path is not None:
             if not isinstance(path, (str, Path)):
                 raise ValueError("plan store path must be str/Path")
@@ -577,6 +584,13 @@ class Planner:
         # Full semantic replay: shape, hashes, chain, state machine.
         self._replay(events)
         self._events = events
+        self._sync_ledger(events, keep_prefix_provenance=False)
+
+    def _sync_ledger(self, events: list[dict], *,
+                     keep_prefix_provenance: bool) -> None:
+        """Rebuild the internal receipt ledger from events,
+        keeping provenance labels aligned 1:1 with receipts."""
+        old = self.ledger._provenance
         self.ledger.receipts = [
             Receipt(seq=e["receipt"]["seq"],
                     claim_id=e["receipt"]["claim_id"],
@@ -586,11 +600,85 @@ class Planner:
                     recorded_at=e["receipt"]["recorded_at"],
                     hash=e["receipt"]["hash"])
             for e in events if e["receipt"] is not None]
+        if keep_prefix_provenance:
+            kept = old[:len(self.ledger.receipts)]
+            self.ledger._provenance = kept + ["unverified-loaded"] * (
+                len(self.ledger.receipts) - len(kept))
+        else:
+            self.ledger._provenance = \
+                ["unverified-loaded"] * len(self.ledger.receipts)
+
+    def _pop_receipt(self) -> None:
+        self.ledger.receipts.pop()
+        if len(self.ledger._provenance) > len(self.ledger.receipts):
+            self.ledger._provenance.pop()
+
+    def _disk_events(self) -> list[dict] | None:
+        """Events currently on disk, or None when no file.
+        Malformed content raises: a whole-file rewrite must never
+        silently clobber state it cannot read."""
+        if self.path is None or not self.path.exists():
+            return None
+        raw = self.path.read_bytes()
+        if len(raw) > MAX_STORE_BYTES:
+            raise ValueError("plan store exceeds size cap")
+        events = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            if len(line) > MAX_EVENT_BYTES:
+                raise ValueError("plan event exceeds size cap")
+            try:
+                event = strict_json(line)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ValueError(
+                    f"malformed plan event on disk: {exc}") from exc
+            events.append(event)
+            if len(events) > MAX_EVENTS:
+                raise ValueError("plan store exceeds event count cap")
+        return events
+
+    def _refresh_from_disk(self) -> None:
+        """Incorporate events another instance/process landed
+        before deriving new ones (C2 class): disk extending memory
+        is reloaded (full replay); memory extending disk (a prior
+        save never landed) proceeds; diverged histories refuse
+        rather than clobber either side. Call under the store
+        lock, so refresh + derive + save is one critical section."""
+        if self.path is None:
+            return
+        self._guard_path()
+        disk = self._disk_events()
+        if disk is None or disk == self._events:
+            return
+        if len(disk) > len(self._events) \
+                and disk[:len(self._events)] == self._events:
+            self._replay(disk)
+            self._events = disk
+            self._sync_ledger(disk, keep_prefix_provenance=True)
+            return
+        if len(self._events) > len(disk) \
+                and self._events[:len(disk)] == disk:
+            return
+        raise ValueError(
+            "plan store on disk has diverged from this instance's "
+            "events; refusing to overwrite a concurrent writer's "
+            "events -- reload the store and retry")
 
     def _save(self) -> None:
         if self.path is None:
             return
         self._guard_path()
+        # CAS guard under the store lock: a writer bypassing the
+        # lock still cannot be silently clobbered.
+        disk = self._disk_events()
+        if disk is not None and disk != self._events and not (
+                len(disk) < len(self._events)
+                and self._events[:len(disk)] == disk):
+            raise ValueError(
+                "plan store changed on disk under this instance; "
+                "refusing to clobber concurrent events -- retry "
+                "so the store refreshes")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.parent.is_symlink():
             raise ValueError("refusing plan store under symlinked dir")
@@ -937,7 +1025,7 @@ class Planner:
         event["hash"] = _event_hash(event)
         if len(canonical(event).encode("utf-8")) > MAX_EVENT_BYTES:
             if receipt is not None:
-                self.ledger.receipts.pop()
+                self._pop_receipt()
             raise ValueError("plan event exceeds size cap")
         # Single replay path: a live append must pass the same
         # semantic re-derivation as a loaded log, before it is
@@ -946,7 +1034,7 @@ class Planner:
             self._replay(self._events + [event])
         except BaseException:
             if receipt is not None:
-                self.ledger.receipts.pop()
+                self._pop_receipt()
             raise
         self._events.append(event)
         try:
@@ -954,7 +1042,7 @@ class Planner:
         except BaseException:
             self._events.pop()
             if receipt is not None:
-                self.ledger.receipts.pop()
+                self._pop_receipt()
             raise
 
     def _next_event(self, kind: str, plan_id: str,
@@ -971,9 +1059,23 @@ class Planner:
                 "hash": ""}
 
     # -- public API ----------------------------------------------------
-    def create_plan(self, plan_id, goal, steps, *, created_by="agent",
+    def create_plan(self, plan_id, goal, steps, *,
+                    created_by="agent",
                     created_at: str | None = None,
-                    supersedes: str | None = None, **kwargs) -> PlanState:
+                    supersedes: str | None = None,
+                    **kwargs) -> PlanState:
+        with self._lock, store_lock(self.path, label="plan"):
+            self._refresh_from_disk()
+            return self._create_plan_locked(
+                plan_id, goal, steps, created_by=created_by,
+                created_at=created_at, supersedes=supersedes,
+                **kwargs)
+
+    def _create_plan_locked(self, plan_id, goal, steps, *,
+                            created_by="agent",
+                            created_at: str | None = None,
+                            supersedes: str | None = None,
+                            **kwargs) -> PlanState:
         """Register a plan. History never mutates: revising a plan
         means creating a new plan that supersedes the old one."""
         if kwargs:
@@ -1006,6 +1108,18 @@ class Planner:
                    evidence_data=None, actor: str | None = None,
                    claimed_at: str | None = None,
                    **kwargs) -> ClaimStepResult:
+        with self._lock, store_lock(self.path, label="plan"):
+            self._refresh_from_disk()
+            return self._claim_step_locked(
+                plan_id, step_id, evidence=evidence,
+                evidence_data=evidence_data, actor=actor,
+                claimed_at=claimed_at, **kwargs)
+
+    def _claim_step_locked(self, plan_id, step_id, *,
+                           evidence=None, evidence_data=None,
+                           actor: str | None = None,
+                           claimed_at: str | None = None,
+                           **kwargs) -> ClaimStepResult:
         """File a step-completion claim through the gate.
 
         The caller supplies evidence, never a verdict, a status, or
@@ -1088,6 +1202,15 @@ class Planner:
     def file_completion(self, plan_id, *, actor: str = "agent",
                         filed_at: str | None = None,
                         **kwargs) -> CompletionResult:
+        with self._lock, store_lock(self.path, label="plan"):
+            self._refresh_from_disk()
+            return self._file_completion_locked(
+                plan_id, actor=actor, filed_at=filed_at, **kwargs)
+
+    def _file_completion_locked(self, plan_id, *,
+                                actor: str = "agent",
+                                filed_at: str | None = None,
+                                **kwargs) -> CompletionResult:
         """File plan completion as a claim through the gate.
 
         The plan_report evidence is built from derived state, never

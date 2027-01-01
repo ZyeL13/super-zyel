@@ -261,11 +261,28 @@ def _restore_store_file(snap: dict, *,
     os.chmod(path, snap["mode"])
 
 
+class _SymlinkedParentError(ValueError):
+    """Store parent dir is a symlink: never parse, read, write,
+    or unlink through it (audit 741b33f B10, ff5dd38 C3)."""
+
+
+def _guard_parent_not_symlink(path: Path) -> None:
+    if path.parent.is_symlink():
+        raise _SymlinkedParentError(
+            f"refusing store under symlinked dir: {path.parent}")
+
+
 def _parse_store_records(path: Path | None) -> list[dict] | None:
-    """JSONL records on disk, None when absent. Malformed
-    content raises so rollback never clobbers unreadable
+    """JSONL records on disk, None when absent or the store
+    file itself is a symlink. The symlinked-parent guard runs
+    BEFORE any parse/read (C3): planted content behind a
+    symlinked parent is never parsed. Malformed content in a
+    real store raises so rollback never clobbers unreadable
     concurrent state."""
-    if path is None or path.is_symlink() or not path.exists():
+    if path is None:
+        return None
+    _guard_parent_not_symlink(path)
+    if path.is_symlink() or not path.exists():
         return None
     records = []
     for line in path.read_bytes().splitlines():
@@ -273,6 +290,46 @@ def _parse_store_records(path: Path | None) -> list[dict] | None:
             continue
         records.append(strict_json(line))
     return records
+
+
+def _rollback_disk_records(path: Path | None) -> list[dict] | None:
+    """Disk records for promote rollback, or None when they
+    must not be read: no path, a symlinked store file, or a
+    symlinked parent dir (C3). Returning None for a symlinked
+    parent lets rollback still excise this promote's own
+    record from memory; the file restore/write step then
+    refuses loudly through its own parent guard, labelling
+    that the on-disk store was not rolled back. Malformed
+    content in a real (non-symlink) store still raises."""
+    if path is None or path.parent.is_symlink() \
+            or path.is_symlink():
+        return None
+    try:
+        return _parse_store_records(path)
+    except _SymlinkedParentError:
+        # Parent swapped for a symlink between the check above
+        # and the parse guard; same handling, nothing parsed.
+        return None
+
+
+def _capture_record_identity(records: list[dict],
+                             entry_id) -> dict | None:
+    """Identity of the record this promote's assert created:
+    id + record hash + exact canonical bytes, captured the
+    moment assert_fact returns (audit ff5dd38 C1). Rollback
+    may excise only a record matching all three; anything
+    else -- an identical concurrent fact, a mutated record --
+    is not provably this promote's and is never deleted.
+    Returns None when the created record cannot be singled
+    out exactly once, so identity is unprovable."""
+    matches = [r for r in records
+               if isinstance(r, dict) and r.get("id") == entry_id]
+    if len(matches) != 1 \
+            or not isinstance(matches[0].get("hash"), str):
+        return None
+    record = matches[0]
+    return {"id": entry_id, "hash": record["hash"],
+            "bytes": canonical(record).encode("utf-8")}
 
 
 def _concurrent_extras(base: list[dict], memory_records: list[dict],
@@ -952,6 +1009,16 @@ class WorkingMemory:
         and re-chained rather than deleted by snapshot
         restore; a concurrent record depending on the
         promoted fact makes rollback refuse loudly instead.
+        The excised semantic record must match the identity
+        (id + hash + exact bytes) captured when assert_fact
+        returned (ff5dd38 C1): an assert that raised before
+        landing excises nothing, so an identical concurrent
+        fact survives, and an unprovable identity deletes
+        nothing and fails loudly. Rollback never parses or
+        reads a store through a symlinked parent/file (C3);
+        a symlinked parent leaves memory rolled back, the
+        planted content untouched, and the unrestored disk
+        store labelled by the loud rollback failure.
         A raised promote therefore leaves semantic memory
         unchanged (concurrent writers' facts aside) and a
         retry is the first promotion, never corroboration of
@@ -1063,6 +1130,8 @@ class WorkingMemory:
             "file": _snapshot_store_file(self._log.path),
         }
         result = None
+        own_identity = None
+        own_resolve_reason = None
         try:
             result = memory.assert_fact(
                 declared["subject"], declared["predicate"],
@@ -1070,21 +1139,28 @@ class WorkingMemory:
                 evidence=evidence_list,
                 evidence_data=evidence_data,
                 asserted_at=at)
+            # C1: capture the created record's identity now,
+            # before any later failure. If assert_fact raised
+            # above, result/own_identity stay None and rollback
+            # deletes no semantic record at all -- an identical
+            # concurrent fact is not this promote's to excise.
+            own_identity = _capture_record_identity(
+                memory._records, result.entry_id)
             if result.fact is not None \
                     and result.fact.status == "trusted":
+                own_resolve_reason = f"promoted:{result.fact.id}"
                 self._close("resolve", item_id,
                             actor=item["source"],
-                            reason=f"promoted:{result.fact.id}",
+                            reason=own_resolve_reason,
                             at=at, _promoted=True)
         except BaseException as exc:
             try:
                 self._rollback_promote(
                     memory, semantic_snap, working_snap,
-                    item_id=item_id, declared=declared,
-                    source=item["source"], at=at,
-                    own_entry_id=(result.entry_id
-                                  if result is not None
-                                  else None))
+                    item_id=item_id, source=item["source"], at=at,
+                    own_identity=own_identity,
+                    own_landed=result is not None,
+                    own_resolve_reason=own_resolve_reason)
             except BaseException as rollback_exc:
                 raise ValueError(
                     f"promote failed ({exc!r}) and semantic "
@@ -1096,8 +1172,9 @@ class WorkingMemory:
         return result
 
     def _rollback_promote(self, memory, semantic_snap,
-                          working_snap, *, item_id, declared,
-                          source, at, own_entry_id) -> None:
+                          working_snap, *, item_id, source, at,
+                          own_identity, own_landed,
+                          own_resolve_reason) -> None:
         """Undo a failed promote WITHOUT clobbering concurrent
         writers (audit 741b33f B6).
 
@@ -1114,27 +1191,77 @@ class WorkingMemory:
         concurrent record depends on the promoted fact (it
         corroborates/supersedes it) or histories diverged,
         excision cannot replay: nothing is overwritten and
-        the conflict raises loudly for the operator."""
-        # -- semantic store
+        the conflict raises loudly for the operator.
+
+        C1 (ff5dd38): the semantic record excised must match
+        the identity captured when this promote's assert
+        returned (id + hash + exact bytes). If assert raised
+        before landing, own_identity is None and NOTHING is
+        excised -- an identical concurrent fact survives. If
+        assert landed but identity is unprovable or no longer
+        matches, nothing is deleted and rollback fails loudly.
+
+        C3 (ff5dd38): disk records are fetched only through
+        _rollback_disk_records, which guards a symlinked
+        parent/file BEFORE any parse/read; planted content is
+        never parsed. In-memory rollback is installed before
+        the file step, whose parent guard then refuses loudly
+        if the disk store cannot be restored. Both stores'
+        rollbacks are attempted even if the first fails, so
+        state is left as consistent as possible and labelled
+        by the raised error."""
+        errors: list[Exception] = []
+        try:
+            self._rollback_semantic(memory, semantic_snap,
+                                    own_identity=own_identity,
+                                    own_landed=own_landed)
+        except Exception as exc:  # noqa: BLE001 - re-raised below
+            errors.append(exc)
+        try:
+            self._rollback_working(
+                working_snap, item_id=item_id, source=source,
+                at=at, own_resolve_reason=own_resolve_reason)
+        except Exception as exc:  # noqa: BLE001 - re-raised below
+            errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ValueError(
+                f"semantic rollback failed ({errors[0]!r}); "
+                f"working rollback also failed "
+                f"({errors[1]!r})") from errors[0]
+
+    def _rollback_semantic(self, memory, semantic_snap, *,
+                           own_identity, own_landed) -> None:
         base = semantic_snap["records"]
-        disk_records = _parse_store_records(memory.path) \
-            if memory.path is not None \
-            and not memory.path.is_symlink() else None
+        disk_records = _rollback_disk_records(memory.path)
         extras = _concurrent_extras(base, memory._records,
                                     disk_records)
         own = None
-        for record in extras:
-            if own_entry_id is not None:
-                if record["id"] == own_entry_id:
-                    own = record
-                    break
-            elif (record["subject"], record["predicate"],
-                  canonical(record["value"]), record["source"],
-                  record["asserted_at"]) == (
-                    declared["subject"], declared["predicate"],
-                    canonical(declared["value"]), source, at):
-                own = record
-                break
+        if own_identity is not None:
+            matches = [
+                r for r in extras
+                if r.get("id") == own_identity["id"]
+                and r.get("hash") == own_identity["hash"]
+                and canonical(r).encode("utf-8")
+                == own_identity["bytes"]]
+            if len(matches) != 1:
+                raise ValueError(
+                    "promote record identity (id + hash + exact "
+                    "bytes) no longer matches exactly one landed "
+                    "record; refusing to delete any semantic "
+                    "record -- inspect the store before retrying")
+            own = matches[0]
+        elif own_landed:
+            raise ValueError(
+                "assert returned but the promote record identity "
+                "was not captured, so no landed record is "
+                "provably this promote's; refusing to delete "
+                "any semantic record -- inspect the store "
+                "before retrying")
+        # own_identity None + not landed: assert raised before
+        # landing, so every extra is a concurrent writer's and
+        # all survive, identical tuple or not (C1).
         survivors = [r for r in extras if r is not own]
         if not survivors:
             memory._records = copy.deepcopy(base)
@@ -1147,8 +1274,10 @@ class WorkingMemory:
             # Replay before installing: a dependent concurrent
             # record refuses here, preserving current state.
             SemanticMemory._replay(merged)
-            _write_records_file(semantic_snap["file"], merged,
-                                unlink_symlink=True)
+            # Install in memory before the file step (C3): if
+            # the file step refuses (symlinked parent), memory
+            # is already rolled back and the loud error labels
+            # the unrestored disk store.
             memory._records = merged
             memory.ledger.receipts = [
                 Receipt(seq=r["receipt"]["seq"],
@@ -1159,21 +1288,30 @@ class WorkingMemory:
                         recorded_at=r["receipt"]["recorded_at"],
                         hash=r["receipt"]["hash"])
                 for r in merged]
-        # -- working log
+            _write_records_file(semantic_snap["file"], merged,
+                                unlink_symlink=True)
+
+    def _rollback_working(self, working_snap, *, item_id, source,
+                          at, own_resolve_reason) -> None:
         wbase = working_snap["records"]
-        wdisk = _parse_store_records(self._log.path) \
-            if self._log.path is not None \
-            and not self._log.path.is_symlink() else None
+        wdisk = _rollback_disk_records(self._log.path)
         wextras = _concurrent_extras(wbase, self._log.records,
                                      wdisk)
+        # Only a resolve this promote actually attempted can be
+        # its own: own_resolve_reason is set only once a trusted
+        # fact landed and close began, and the record must match
+        # item/actor/time/reason exactly. Assert-raised and
+        # untrusted promotes delete no working record.
         wown = None
-        for record in wextras:
-            if record["event"] == "resolve" \
-                    and record["item_id"] == item_id \
-                    and isinstance(record["reason"], str) \
-                    and record["reason"].startswith("promoted:"):
-                wown = record
-                break
+        if own_resolve_reason is not None:
+            for record in wextras:
+                if record["event"] == "resolve" \
+                        and record["item_id"] == item_id \
+                        and record["actor"] == source \
+                        and record["at"] == at \
+                        and record["reason"] == own_resolve_reason:
+                    wown = record
+                    break
         wsurvivors = [r for r in wextras if r is not wown]
         if not wsurvivors:
             # Restore only if records actually changed (a
@@ -1189,9 +1327,9 @@ class WorkingMemory:
         else:
             wmerged = _rechain_working(wbase, wsurvivors)
             self._replay(wmerged)
+            self._log.records = wmerged
             _write_records_file(working_snap["file"], wmerged,
                                 unlink_symlink=False)
-            self._log.records = wmerged
 
     # -- query -----------------------------------------------------------
     def snapshot(self, *, now: str | None = None,

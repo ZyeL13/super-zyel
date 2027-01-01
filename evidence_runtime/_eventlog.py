@@ -9,6 +9,16 @@ live append (the caller's ``replay`` callable re-derives state from
 the records and raises ValueError on anything internally
 inconsistent, so live state can never diverge from replayed state).
 
+Appends hold the cross-process store lock (``_store_lock``) across
+rebase + derive + save, so concurrent writers serialise and extend
+the true on-disk head instead of clobbering each other from stale
+snapshots (audit ff5dd38 C2/N3). Consumers that derive record
+bodies from current state (ids, capacity evictions) must do that
+derivation inside ``locked()`` after ``refresh()``, or pass a
+callable body to ``append``/``append_many``; a body derived from a
+stale snapshot that no longer replays fails loudly, never silently
+overwrites a concurrent writer.
+
 Without an externally stored anchor a full rewrite is undetectable
 from the file alone, exactly like the receipt ledger.
 """
@@ -18,9 +28,10 @@ import json
 import re
 from pathlib import Path
 
+from ._store_lock import atomic_write as _atomic_write
+from ._store_lock import store_lock
 from .gate import strict_json
 from .schema import GENESIS, canonical, sha256_hex
-from .self_improve import _atomic_write
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -114,11 +125,17 @@ class EventLog:
         for line in raw.splitlines():
             if not line.strip():
                 continue
+            if len(line) > self.max_entry_bytes:
+                raise ValueError(
+                    f"{self.label} record exceeds entry size cap")
             try:
                 records.append(strict_json(line))
             except (ValueError, UnicodeDecodeError) as exc:
                 raise ValueError(
                     f"malformed {self.label} record: {exc}") from exc
+            if len(records) > self.max_entries:
+                raise ValueError(
+                    f"{self.label} store exceeds entry count cap")
         return records
 
     def _rebase_onto_disk(self) -> None:
@@ -144,13 +161,43 @@ class EventLog:
             "(concurrent writer or fork); refusing to overwrite "
             "it with a stale snapshot")
 
-    def append_many(self, bodies: list[dict]) -> list[dict]:
+    def locked(self):
+        """Hold this log's cross-process store lock across a
+        multi-step consumer operation. Reentrant on the same
+        thread: appends inside re-acquire by refcount. Pair with
+        refresh() first so state derivation sees every landed
+        record. No-op for an in-memory log."""
+        return store_lock(self.path, label=self.label)
+
+    def refresh(self) -> None:
+        """Adopt records another writer landed (replay-validated).
+        Call inside locked() before deriving new records from
+        current state; appends refresh again under the lock."""
+        with self.locked():
+            self._rebase_onto_disk()
+
+    def append_many(self, bodies: list) -> list[dict]:
         """Append events atomically: replay-validated as one batch
         before anything is persisted; save failure rolls back.
-        Concurrent appends are rebased onto, never clobbered."""
+        The whole rebase + derive + save runs under the
+        cross-process store lock, so concurrent writers serialise
+        and every append extends the true on-disk head -- never a
+        silent whole-file clobber (C2/N3). A body may be a dict,
+        or a callable taking the current (post-rebase) records and
+        returning the body dict, for ids/state derived from the
+        log itself."""
         if not bodies:
             return []
+        with self.locked():
+            return self._append_many_locked(bodies)
+
+    def _append_many_locked(self, bodies: list) -> list[dict]:
         self._rebase_onto_disk()
+        bodies = [body(list(self.records)) if callable(body)
+                  else body for body in bodies]
+        if not all(isinstance(body, dict) for body in bodies):
+            raise ValueError(
+                f"{self.label} event body must be a dict")
         if len(self.records) + len(bodies) > self.max_entries:
             raise ValueError(f"{self.label} store entry cap reached")
         new: list[dict] = []

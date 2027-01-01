@@ -70,19 +70,22 @@ Honest limits, plainly:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import secrets
 import stat
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from ._store_lock import atomic_write as _atomic_write
+from ._store_lock import store_lock
 from .gate import strict_json
 from .schema import GENESIS, canonical, now_iso, sha256_hex
-from .self_improve import _atomic_write
 
 # ------------------------------------------------------------------
 # Ed25519 (RFC 8032), pure Python, extended coordinates.
@@ -595,6 +598,11 @@ class IdentityRegistry:
         self.path: Path | None = None
         self._events: list[dict] = []
         self._state = self._empty_state()
+        # Serialises mutations on this instance; the cross-process
+        # store lock (held across refresh + derive + save in every
+        # mutator) serialises writers across instances/processes
+        # so whole-file rewrites never clobber (audit C2 class).
+        self._lock = threading.RLock()
         self.expected_anchor = expected_anchor
         self.expected_genesis_fingerprint = \
             expected_genesis_fingerprint
@@ -728,10 +736,85 @@ class IdentityRegistry:
         self._state = self._replay(events)
         self._events = events
 
+    def _disk_events(self) -> list[dict] | None:
+        """Events currently on disk, or None when no file.
+        Malformed content raises: a whole-file rewrite must never
+        silently clobber state it cannot read."""
+        if self.path is None or not self.path.exists():
+            return None
+        raw = self.path.read_bytes()
+        if len(raw) > MAX_STORE_BYTES:
+            raise ValueError("identity store exceeds size cap")
+        events = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            if len(line) > MAX_EVENT_BYTES:
+                raise ValueError("identity event exceeds size cap")
+            try:
+                event = strict_json(line)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ValueError(
+                    f"malformed identity event on disk: {exc}") \
+                    from exc
+            events.append(event)
+            if len(events) > MAX_EVENTS:
+                raise ValueError("identity store exceeds event cap")
+        return events
+
+    def _refresh_from_disk(self) -> None:
+        """Incorporate events another instance/process landed
+        before deriving new ones (C2 class): disk extending memory
+        is reloaded (full replay, pins re-checked); memory
+        extending disk (a prior save never landed) proceeds;
+        diverged histories refuse rather than clobber either
+        side. Call under the store lock."""
+        if self.path is None:
+            return
+        self._guard_path()
+        disk = self._disk_events()
+        if disk is None or disk == self._events:
+            return
+        if len(disk) > len(self._events) \
+                and disk[:len(self._events)] == self._events:
+            state = self._replay(disk)
+            self._events = disk
+            self._state = state
+            self.check_expected()
+            return
+        if len(self._events) > len(disk) \
+                and self._events[:len(disk)] == disk:
+            return
+        raise ValueError(
+            "identity store on disk has diverged from this "
+            "instance's events; refusing to overwrite a concurrent "
+            "writer's events -- reload the store and retry")
+
+    @contextlib.contextmanager
+    def _mutation(self):
+        """One identity mutation as a cross-process critical
+        section: instance lock + store lock + refresh, so the
+        event (seq/prev_hash, delegation parent, nonce check) is
+        derived from the true on-disk head and saved before any
+        other writer can interleave."""
+        with self._lock, store_lock(self.path, label="identity"):
+            self._refresh_from_disk()
+            yield
+
     def _save(self) -> None:
         if self.path is None:
             return
         self._guard_path()
+        # CAS guard under the store lock: a writer bypassing the
+        # lock still cannot be silently clobbered.
+        disk = self._disk_events()
+        if disk is not None and disk != self._events and not (
+                len(disk) < len(self._events)
+                and self._events[:len(disk)] == disk):
+            raise ValueError(
+                "identity store changed on disk under this "
+                "instance; refusing to clobber concurrent events "
+                "-- retry so the store refreshes")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.parent.is_symlink():
             raise ValueError("refusing identity store under symlinked dir")
@@ -1495,6 +1578,18 @@ class IdentityRegistry:
                  recovery_id: str | None = None,
                  timestamp: str | None = None,
                  genesis: bool = False) -> Identity:
+        with self._mutation():
+            return self._register_locked(
+                identity_id, keypair, role=role, scopes=scopes,
+                expires_at=expires_at, recovery_id=recovery_id,
+                timestamp=timestamp, genesis=genesis)
+
+    def _register_locked(self, identity_id: str, keypair: KeyPair, *,
+                         role: str, scopes,
+                         expires_at: str | None = None,
+                         recovery_id: str | None = None,
+                         timestamp: str | None = None,
+                         genesis: bool = False) -> Identity:
         """Register an identity, self-signed by its key (proof of
         possession). First-come: binding the id to a real person is
         out-of-band.
@@ -1529,6 +1624,15 @@ class IdentityRegistry:
               identity_id: str, scopes, *,
               role: str | None = None, reason: str = "",
               timestamp: str | None = None) -> Identity:
+        with self._mutation():
+            return self._grant_locked(
+                admin_id, admin_keypair, identity_id, scopes,
+                role=role, reason=reason, timestamp=timestamp)
+
+    def _grant_locked(self, admin_id: str, admin_keypair: KeyPair,
+                      identity_id: str, scopes, *,
+                      role: str | None = None, reason: str = "",
+                      timestamp: str | None = None) -> Identity:
         """Grant scopes and/or an effective role, signed by an
         identity holding GRANTED identity_admin. An admin may
         grant itself more (it is already the operator); a
@@ -1551,6 +1655,19 @@ class IdentityRegistry:
                      identity_id: str, scopes, *,
                      reset_role: bool = False, reason: str = "",
                      timestamp: str | None = None) -> Identity:
+        with self._mutation():
+            return self._revoke_grant_locked(
+                admin_id, admin_keypair, identity_id, scopes,
+                reset_role=reset_role, reason=reason,
+                timestamp=timestamp)
+
+    def _revoke_grant_locked(self, admin_id: str,
+                             admin_keypair: KeyPair,
+                             identity_id: str, scopes, *,
+                             reset_role: bool = False,
+                             reason: str = "",
+                             timestamp: str | None = None
+                             ) -> Identity:
         """Revoke granted scopes (and optionally reset the
         effective role to unprivileged), signed by an
         identity_admin holder. The last identity_admin cannot be
@@ -1571,6 +1688,15 @@ class IdentityRegistry:
     def rotate(self, identity_id: str, old_keypair: KeyPair,
                new_keypair: KeyPair, *,
                timestamp: str | None = None) -> Identity:
+        with self._mutation():
+            return self._rotate_locked(
+                identity_id, old_keypair, new_keypair,
+                timestamp=timestamp)
+
+    def _rotate_locked(self, identity_id: str,
+                       old_keypair: KeyPair,
+                       new_keypair: KeyPair, *,
+                       timestamp: str | None = None) -> Identity:
         """Rotate to a new key, signed by the old key AND by the
         new key (proof of possession). Signatures by the old key
         timestamped before rotation still verify historically; new
@@ -1603,6 +1729,16 @@ class IdentityRegistry:
     def revoke(self, identity_id: str, signer_keypair: KeyPair, *,
                signer_id: str | None = None, reason: str = "",
                timestamp: str | None = None) -> Identity:
+        with self._mutation():
+            return self._revoke_locked(
+                identity_id, signer_keypair, signer_id=signer_id,
+                reason=reason, timestamp=timestamp)
+
+    def _revoke_locked(self, identity_id: str,
+                       signer_keypair: KeyPair, *,
+                       signer_id: str | None = None,
+                       reason: str = "",
+                       timestamp: str | None = None) -> Identity:
         """Revoke an identity, signed by itself or its designated
         recovery identity."""
         timestamp = timestamp or now_iso()
@@ -1622,6 +1758,21 @@ class IdentityRegistry:
                  max_uses: int | None = None,
                  can_redelegate: bool = False,
                  timestamp: str | None = None) -> dict:
+        with self._mutation():
+            return self._delegate_locked(
+                delegation_id, delegator_id, delegator_keypair,
+                delegate_id, scope, expires_at=expires_at,
+                max_uses=max_uses, can_redelegate=can_redelegate,
+                timestamp=timestamp)
+
+    def _delegate_locked(self, delegation_id: str,
+                         delegator_id: str,
+                         delegator_keypair: KeyPair,
+                         delegate_id: str, scope, *,
+                         expires_at: str,
+                         max_uses: int | None = None,
+                         can_redelegate: bool = False,
+                         timestamp: str | None = None) -> dict:
         """Delegate scoped authority, signed by the delegator.
         Scope can never exceed what the delegator itself holds as
         GRANTED direct scope, or via one live re-delegable
@@ -1658,6 +1809,16 @@ class IdentityRegistry:
                           delegator_keypair: KeyPair, *,
                           reason: str = "",
                           timestamp: str | None = None) -> dict:
+        with self._mutation():
+            return self._revoke_delegation_locked(
+                delegation_id, delegator_keypair, reason=reason,
+                timestamp=timestamp)
+
+    def _revoke_delegation_locked(self, delegation_id: str,
+                                  delegator_keypair: KeyPair, *,
+                                  reason: str = "",
+                                  timestamp: str | None = None
+                                  ) -> dict:
         delegation = self._state["delegations"].get(delegation_id)
         if delegation is None:
             raise ValueError(f"unknown delegation: {delegation_id}")
@@ -1726,6 +1887,39 @@ class IdentityRegistry:
                 "anchoring": self.anchoring_label()}
 
     def verify_signed_payload(
+            self, signed, *, expected_context: str,
+            expected_fields: dict | None = None,
+            scope: str | None = None,
+            now: str | None = None,
+            window_seconds: int = DEFAULT_WINDOW_SECONDS,
+            historical: bool = False,
+            consume_nonce: bool = False,
+            recorded_nonce_ok: bool = False,
+            nonce_signer_keypair: KeyPair | None = None) -> dict:
+        """See _verify_signed_payload_inner for the full contract.
+        The consume_nonce form additionally runs under the store
+        lock with a disk refresh (nonce check-then-append)."""
+        if consume_nonce:
+            # Nonce replay is check-then-append: refresh under the
+            # store lock so two processes consuming the same nonce
+            # cannot both pass the recorded check.
+            with self._mutation():
+                return self._verify_signed_payload_inner(
+                    signed, expected_context=expected_context,
+                    expected_fields=expected_fields, scope=scope,
+                    now=now, window_seconds=window_seconds,
+                    historical=historical, consume_nonce=True,
+                    recorded_nonce_ok=recorded_nonce_ok,
+                    nonce_signer_keypair=nonce_signer_keypair)
+        return self._verify_signed_payload_inner(
+            signed, expected_context=expected_context,
+            expected_fields=expected_fields, scope=scope, now=now,
+            window_seconds=window_seconds, historical=historical,
+            consume_nonce=False,
+            recorded_nonce_ok=recorded_nonce_ok,
+            nonce_signer_keypair=nonce_signer_keypair)
+
+    def _verify_signed_payload_inner(
             self, signed, *, expected_context: str,
             expected_fields: dict | None = None,
             scope: str | None = None,

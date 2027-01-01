@@ -91,13 +91,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from ._store_lock import atomic_write as _atomic_write
+from ._store_lock import store_lock
 from .gate import (ANY_EVIDENCE_CLAIM_TYPES,
                    CANONICAL_REQUIRED_EVIDENCE, DEFAULT_CLAIM_TYPES,
                    RECOGNISED_EVIDENCE_KINDS, evaluate, strict_json)
 from .ledger import ReceiptLedger
 from .schema import (GENESIS, Action, Claim, EvidenceRef, Outcome,
                      Receipt, Verdict, canonical, now_iso, sha256_hex)
-from .self_improve import _atomic_write
 
 CLAIM_TYPE = "fact_asserted"
 MAX_ENTRIES = 10_000
@@ -567,6 +568,15 @@ class SemanticMemory:
         # re-derivation, and record-kind semantics.
         self._replay(records)
         self._records = records
+        self._sync_ledger(records, keep_prefix_provenance=False)
+
+    def _sync_ledger(self, records: list[dict], *,
+                     keep_prefix_provenance: bool) -> None:
+        """Rebuild the internal receipt ledger from records,
+        keeping provenance labels aligned 1:1 with receipts.
+        Adopted foreign records are unverified-loaded; our own
+        prefix keeps the labels it earned live."""
+        old = self.ledger._provenance
         self.ledger.receipts = [
             Receipt(seq=r["receipt"]["seq"],
                     claim_id=r["receipt"]["claim_id"],
@@ -576,6 +586,18 @@ class SemanticMemory:
                     recorded_at=r["receipt"]["recorded_at"],
                     hash=r["receipt"]["hash"])
             for r in records]
+        if keep_prefix_provenance:
+            kept = old[:len(records)]
+            self.ledger._provenance = kept + ["unverified-loaded"] * (
+                len(records) - len(kept))
+        else:
+            self.ledger._provenance = \
+                ["unverified-loaded"] * len(records)
+
+    def _pop_receipt(self) -> None:
+        self.ledger.receipts.pop()
+        if len(self.ledger._provenance) > len(self.ledger.receipts):
+            self.ledger._provenance.pop()
 
     def _disk_records(self) -> list[dict] | None:
         """Records currently on disk, or None when no file.
@@ -590,12 +612,16 @@ class SemanticMemory:
         for line in raw.splitlines():
             if not line.strip():
                 continue
+            if len(line) > MAX_ENTRY_BYTES:
+                raise ValueError("memory record exceeds entry size cap")
             try:
                 records.append(strict_json(line))
             except (ValueError, UnicodeDecodeError) as exc:
                 raise ValueError(
                     f"malformed memory record on disk: {exc}") \
                     from exc
+            if len(records) > MAX_ENTRIES:
+                raise ValueError("memory store exceeds entry count cap")
         return records
 
     def _refresh_from_disk(self) -> None:
@@ -617,15 +643,7 @@ class SemanticMemory:
                 and disk[:len(self._records)] == self._records:
             self._replay(disk)
             self._records = disk
-            self.ledger.receipts = [
-                Receipt(seq=r["receipt"]["seq"],
-                        claim_id=r["receipt"]["claim_id"],
-                        outcome=r["receipt"]["outcome"],
-                        verdict_hash=r["receipt"]["verdict_hash"],
-                        prev_hash=r["receipt"]["prev_hash"],
-                        recorded_at=r["receipt"]["recorded_at"],
-                        hash=r["receipt"]["hash"])
-                for r in disk]
+            self._sync_ledger(disk, keep_prefix_provenance=True)
             return
         if len(self._records) > len(disk) \
                 and self._records[:len(disk)] == disk:
@@ -640,11 +658,12 @@ class SemanticMemory:
         if self.path is None:
             return
         self._guard_path()
-        # Compare-and-swap guard (B6): if the file gained
-        # records this instance does not hold (a writer landed
-        # between refresh and save), rewriting from memory
-        # would erase them. Refuse; the caller rolls its own
-        # record back and a retry refreshes first.
+        # Compare-and-swap guard (B6), now belt-and-braces under
+        # the cross-process store lock (C2): a lock-respecting
+        # writer cannot land between refresh and save, but a
+        # writer bypassing the lock still cannot be silently
+        # clobbered -- refuse, the caller rolls its own record
+        # back, and a retry refreshes first.
         disk = self._disk_records()
         if disk is not None and disk != self._records and not (
                 len(disk) < len(self._records)
@@ -925,11 +944,12 @@ class SemanticMemory:
 
         The caller supplies the fact and its evidence, never a
         verdict and never a confidence: both are derived here.
-        Serialised on this instance and refreshed from disk
-        first (B6), so a concurrent writer's landed fact is
-        incorporated, never erased by a stale whole-file
-        rewrite."""
-        with self._lock:
+        Serialised on this instance, and across processes by the
+        store lock held across refresh + derive + save (C2), so a
+        concurrent writer's landed fact is incorporated before
+        this record's seq/id/prev_hash are derived, never erased
+        by a stale whole-file rewrite."""
+        with self._lock, store_lock(self.path, label="memory"):
             self._refresh_from_disk()
             return self._assert_fact_locked(
                 subject, predicate, value, source=source,
@@ -1063,7 +1083,7 @@ class SemanticMemory:
         # state never applies it.
         record["hash"] = _record_hash(record)
         if len(canonical(record).encode("utf-8")) > MAX_ENTRY_BYTES:
-            self.ledger.receipts.pop()
+            self._pop_receipt()
             raise ValueError("memory record exceeds entry size cap")
         # Single replay path: a live append must pass the same
         # semantic re-derivation as a loaded store, before it is
@@ -1071,14 +1091,14 @@ class SemanticMemory:
         try:
             self._replay(self._records + [record])
         except BaseException:
-            self.ledger.receipts.pop()
+            self._pop_receipt()
             raise
         self._records.append(record)
         try:
             self._save()
         except BaseException:
             self._records.pop()
-            self.ledger.receipts.pop()
+            self._pop_receipt()
             raise
 
         facts = self._facts()

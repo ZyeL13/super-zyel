@@ -254,7 +254,18 @@ Original data stays off-chain, encrypted, access-controlled.
    anchored or baselined. Anchored status is credited only
    from the recognised provider with verified evidence;
    state-replayed claims are labelled state-claimed and
-   re-verified before suppressing a retry.
+   re-verified before suppressing a retry. Publishes are
+   preceded by a durable per-seq publish-intent record, so an
+   unknown publish outcome is labelled submitted-unknown and
+   never blindly republished (fetch providers reconcile,
+   generic providers wait for operator resolution), and
+   state-claimed timing is bounded/labelled so forged unsigned
+   state cannot wedge ticks or force a mint. All whole-file
+   stores (semantic/working memory, calibration, planning,
+   identity, ledger, cadence state, skills registry) append
+   under a cross-process flock store lock with re-read/rebase
+   onto the on-disk head inside the lock: concurrent writers
+   all land or fail loudly, never silently lost.
    Cadence state is not itself a checkpointed store (it records
    checkpoints; committing to it from inside one would be
    circular). Proof bundles (full

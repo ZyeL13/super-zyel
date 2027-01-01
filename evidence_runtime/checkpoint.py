@@ -122,6 +122,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
 
+from ._store_lock import store_lock
 from .gate import strict_json
 from .identity import (KeyPair, _parse_iso, ed25519_verify,
                        fingerprint as _fp)
@@ -2178,6 +2179,15 @@ class LocalFileAnchorProvider:
         self._guard_path()
         if not self.path.parent.is_dir():
             raise ValueError("anchor parent must be a real directory")
+        # Check-then-append under the cross-process store lock:
+        # two publishers of the same seq with different hashes
+        # cannot both pass the existing-check and append
+        # conflicting anchors; the loser fails loudly (C2 class).
+        with store_lock(self.path, label="local anchor"):
+            return self._publish_locked(checkpoint)
+
+    def _publish_locked(self, checkpoint: dict) -> str:
+        self._guard_path()
         existing = self.fetch(checkpoint["seq"])
         if existing is not None and existing != checkpoint["hash"]:
             raise ValueError(

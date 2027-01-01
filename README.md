@@ -34,7 +34,7 @@ rented from the LLM. [ARCHITECTURE.md](ARCHITECTURE.md) maps each
 component with its honest status and the roadmap behind it.
 
 Everything below is implemented and covered by the test suite
-(641 tests passing, 1 live-devnet test skipped unless explicitly
+(710 tests passing, 1 live-devnet test skipped unless explicitly
 enabled). Where a mechanism has a known limit, the limit is stated
 next to the mechanism, not buried.
 
@@ -57,7 +57,7 @@ python3 -m evidence_runtime anchor-demo      # anchor a checkpoint hash on Solan
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
 python3 -m evidence_runtime verify-bundle <bundle.json> --fingerprint <fp>
 python3 -m evidence_runtime verify-bundle <bundle.json> --anchor-pubkey <base58>
-python3 -m pytest                            # 641 tests
+python3 -m pytest                            # 710 tests
 ```
 
 Exit codes are part of the contract, because automation will read
@@ -444,6 +444,14 @@ skipping them. Concurrent ticks are serialised by a kernel flock on the lockfile
 (a paused holder cannot be stale-stolen into a double publish;
 ownership is revalidated before every publish and state append);
 exactly one wins, the other returns `locked` and records nothing.
+Every publish first writes a durable per-sequence publish-intent
+record: if the outcome is ever unknown (crash, lost result, lockfile
+unlinked mid-publish), the sequence is labelled `submitted-unknown`
+and never blindly republished — fetch-capable providers reconcile
+it, generic providers wait for operator resolution. Timing claimed
+by the unsigned state file is bounded and labelled state-claimed;
+it cannot wedge ticks or force a mint from far outside the trusted
+window.
 Checkpoint creation is durable in state before any publish, queued
 seqs are fetch-verified before republishing, and every
 non-confirming outcome — including `submitted-unconfirmed` — counts
@@ -492,6 +500,18 @@ the earlier phases. One rule from the roadmap is absolute: **the
 full memory and the agent's chain-of-thought never go on-chain** —
 only hashes, metadata, signatures, and proofs; original data stays
 off-chain, access-controlled.
+
+## Concurrent writers
+
+Every whole-file store — semantic memory, working memory,
+calibration, planning, identity, the receipt ledger, cadence state,
+and the skills registry — appends under a cross-process store lock
+(kernel flock on a lockfile beside the store, non-inheritable fd),
+re-reading and rebasing onto the true on-disk head inside the lock.
+Concurrent processes therefore all land, or a writer that cannot
+acquire the lock within its bound fails loudly; appends are never
+silently lost to a whole-file rewrite. Promote rollback likewise
+only ever excises a record provably created by that promote.
 
 ## Trust model and honest limits
 
@@ -577,7 +597,7 @@ was archived or deleted and why, is in [MIGRATION.md](MIGRATION.md).
 ## Development
 
 ```bash
-python3 -m pytest        # 641 tests, 1 live-devnet test skipped
+python3 -m pytest        # 710 tests, 1 live-devnet test skipped
 ```
 
 Runtime code is standard-library only, Python 3.11+. The package is

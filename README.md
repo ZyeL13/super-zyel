@@ -34,7 +34,7 @@ rented from the LLM. [ARCHITECTURE.md](ARCHITECTURE.md) maps each
 component with its honest status and the roadmap behind it.
 
 Everything below is implemented and covered by the test suite
-(579 tests passing, 1 live-devnet test skipped unless explicitly
+(641 tests passing, 1 live-devnet test skipped unless explicitly
 enabled). Where a mechanism has a known limit, the limit is stated
 next to the mechanism, not buried.
 
@@ -57,7 +57,7 @@ python3 -m evidence_runtime anchor-demo      # anchor a checkpoint hash on Solan
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
 python3 -m evidence_runtime verify-bundle <bundle.json> --fingerprint <fp>
 python3 -m evidence_runtime verify-bundle <bundle.json> --anchor-pubkey <base58>
-python3 -m pytest                            # 579 tests
+python3 -m pytest                            # 641 tests
 ```
 
 Exit codes are part of the contract, because automation will read
@@ -188,13 +188,20 @@ the store derives Brier score, reliability bins, and expected
 calibration error. The demo is deliberately overconfident — 25
 predictions at 0.9, 10 correct — and the numbers say so: Brier 0.49,
 ECE 0.5. Below 20 resolved predictions the status is `INSUFFICIENT`
-and no score is claimed; that floor cannot be lowered by parameter,
-and subgroup scores below it are withheld, counts only. Per-bin
-adjustment suggestions are reported as `suggestion_not_applied` and
-never applied automatically. A semantic fact's derived confidence can
-register as a prediction, bound to the real fact, timestamped at
-registration (never backdated to assertion), and resolved through
-the fact-status path when the fact is superseded or confirmed.
+and no score is claimed; that floor cannot be lowered by parameter.
+Withholding is differencing-safe: if any subgroup or bin in a report
+is below the floor, every score aggregate in that report is withheld
+(counts only, status `SUPPRESSED_DIFFERENCING_RISK`), because an
+overall score plus an above-floor subgroup would let anyone subtract
+out the small group's score exactly. Per-bin adjustment suggestions
+are reported as `suggestion_not_applied` and never applied
+automatically. A semantic fact's derived confidence can register as
+a prediction, bound to the real fact's assertion record,
+timestamped at registration — registration backdated before the
+fact's latest corroboration is refused, since the confidence then
+was not the confidence now — and resolved through the fact-status
+path, against that same fact record, when the fact is superseded or
+confirmed.
 Selection bias — only registering easy predictions — is real and
 undetectable by the store; the numbers measure the predictions that
 were recorded.
@@ -404,25 +411,43 @@ lengths/heads, growth, elapsed, and anchor results, replay-validated
 on load so tampering fails closed. Checkpoint files
 (`checkpoints/checkpoint-NNNNNN.json`) are written before the state
 event that records them, atomically and without clobbering. Crash
-safety is reconciliation: every tick scans the checkpoint directory,
-validates shape, hash, signature, and chain linkage, and adopts any
-checkpoint the state does not know yet instead of minting a duplicate
-sequence number. State claiming a checkpoint whose file is gone, a
+safety is reconciliation, but the checkpoint directory is not
+trusted: an orphan checkpoint the state does not know yet is adopted
+only if it is signed by the configured signer (exact fingerprint and
+identity, registry-checked when a registry is configured), its store
+commitments are continuous with the previous checkpoint, and they
+match a prefix of the current workspace stores. An unsigned,
+wrong-signer, or fabricated-store orphan is refused loudly — never
+anchored, never made the baseline. A runner with no signer refuses
+orphans too, unless the operator explicitly opts into
+`accept_unsigned_orphans=True`, which is labelled in the tick result
+and state. State claiming a checkpoint whose file is gone, a
 sequence gap, or a state/file hash conflict all fail closed.
 
 With `anchor=True`, each new checkpoint is published through the
 injected provider, or through `SolanaAnchorProvider` on its devnet
 default when an anchoring keypair is supplied (loaded from its key
 file, so pending-anchor reconciliation derives the canonical
-per-pubkey state). An anchor failure
-never loses the checkpoint: the failure is recorded, the checkpoint
-joins a pending queue, and the next tick retries it before deciding
-anything else. A checkpoint already recorded anchored is never
-published again; a crash between publish and state save may re-call
-publish, which the Solana and local providers make idempotent for
-the identical checkpoint. Concurrent ticks are serialised by an
-ownership-token lockfile; exactly one wins, the other returns
-`locked` and records nothing. Backdated ticks are refused.
+per-pubkey state). Publishes are bounded per tick
+(`max_publishes_per_tick`, default 5) in sequence order; the
+remainder stays queued and labelled. `anchored` is recorded only
+from the recognised Solana provider with verified evidence; a
+generic provider's claim is recorded `published_unverified` and stays
+pending. Anchored status replayed from the unsigned state file is
+labelled state-claimed and re-verified through the provider before
+it suppresses a retry. An anchor failure never loses the checkpoint:
+the failure is recorded immediately, the checkpoint joins a pending
+queue with bounded attempts and backoff, and later ticks retry it —
+one poisoned pending cannot starve the rest. Enabling anchoring
+late queues previously unanchored checkpoints instead of silently
+skipping them. Concurrent ticks are serialised by an
+ownership-token lockfile with rename-and-check release; exactly one
+wins, the other returns `locked` and records nothing. Backdated and
+far-future ticks are refused, and a skipped tick cannot poison the
+monotonic baseline. Every supplied anchor/signer option either takes
+effect or is refused at construction; `retire_stores` and
+`rotation_prev_keypair` pass through for coverage changes and signer
+rotation.
 
 Honest limits: this is a runner, not a daemon — cron or systemd own
 the clock, and a workspace nobody ticks does not checkpoint.
@@ -544,7 +569,7 @@ was archived or deleted and why, is in [MIGRATION.md](MIGRATION.md).
 ## Development
 
 ```bash
-python3 -m pytest        # 579 tests, 1 live-devnet test skipped
+python3 -m pytest        # 641 tests, 1 live-devnet test skipped
 ```
 
 Runtime code is standard-library only, Python 3.11+. The package is

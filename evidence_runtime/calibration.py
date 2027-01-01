@@ -16,12 +16,23 @@ predate the prediction.
 Minimum-n honesty: below ``MIN_RESOLVED`` resolved predictions the
 report status is INSUFFICIENT with counts only -- no Brier, no ECE,
 no calibration claim from a handful of outcomes. ``min_resolved``
-can only raise that floor, never lower it, and the same floor
-withholds subgroup (by_source/by_kind) scores and per-bin
-mean/observed/gap: a group or bin below the floor exposes counts
-only. The per-bin observed frequency is reported as a labelled
-suggestion (``suggestion_not_applied``) only for bins at or above
-the floor; it is never auto-applied to fact confidence or
+can only raise that floor, never lower it. Withholding only the
+below-floor cell is NOT enough (audit 8900ae7 N1): 20 alice + 1 bob
+with alice and overall scores released recovers bob's Brier exactly
+by differencing, and the same algebra works across by_source,
+by_kind, bins, and overall in combination. So release is
+floor-safe as a whole: if ANY non-empty cell of ANY released
+partition (by_source, by_kind, reliability bins) is below the
+floor, ALL score aggregates are withheld -- overall Brier/ECE,
+every subgroup score (above-floor groups included, they are the
+differencing complement), per-bin mean/observed/gap, and suggested
+confidences -- counts only, status SUPPRESSED_DIFFERENCING_RISK,
+labelled ``suppressed_differencing_risk``. Scores release only
+when every non-empty cell in every partition is at or above the
+floor (empty bins carry no outcomes and do not trigger
+suppression). The per-bin observed frequency is reported as a
+labelled suggestion (``suggestion_not_applied``) only on such a
+full release; it is never auto-applied to fact confidence or
 anywhere else. Adjusting confidence is an operator decision,
 recorded elsewhere if taken.
 
@@ -34,11 +45,26 @@ tampered facts are refused, as are superseded/contested/unverified
 facts (already decided, or confidence is a cap rather than a
 belief). Registration time is the prediction's creation time --
 never backdated to the fact's ``asserted_at``, which is recorded
-separately as ``fact_asserted_at``. Fact predictions resolve only
-through ``resolve_fact_prediction`` (superseded -> false, trusted
--> true, contested refuses); the generic ``resolve()`` refuses
-kind=fact so the contested guard cannot be bypassed. Plan-step
-forecasts register the same way by reference.
+separately as ``fact_asserted_at``. Confidence is bound as-of
+creation time (audit 8900ae7 N2): an explicit ``created_at``
+before the fact's latest confidence-affecting event (assertion or
+any corroboration recorded in that memory) is refused, so a
+confidence earned by later corroboration cannot be recorded as if
+held earlier; a future ``created_at`` is refused too. Registration
+also records the fact's assertion ``record_hash`` as
+``fact_record_hash``, and ``resolve_fact_prediction`` verifies it
+(audit 8900ae7 N3): a foreign memory reusing the same fact id,
+triple, and source but holding a different assertion record
+refuses, while legitimate trusted -> superseded/contested
+transitions of the SAME assertion record in the same memory still
+resolve/refuse by status. Fact predictions resolve only through
+``resolve_fact_prediction`` (superseded -> false, trusted -> true,
+contested refuses); the generic ``resolve()`` refuses kind=fact
+so the contested guard cannot be bypassed. Plan-step forecasts
+register the same way by reference. Pre-binding logs (no
+``fact_record_hash``) still load, but their fact predictions are
+unbound and ``resolve_fact_prediction`` refuses them fail-closed
+rather than resolving against an unverifiable memory.
 
 Honest limits: calibration measures stated confidence against
 RECORDED outcomes. Outcome evidence carries the same disclosed H4
@@ -48,7 +74,19 @@ and source are attestations, and a forecaster who only registers
 easy predictions calibrates beautifully on a biased sample -- the
 store cannot detect selection bias in what was never recorded.
 Without an externally stored anchor a full log rewrite is
-undetectable from the file alone.
+undetectable from the file alone. Fact binding is to the assertion
+record hash: a byte-identical copy of that record (a fork of the
+same memory history) is the same record and cannot be told apart
+from the original memory by the hash alone -- divergent later
+history on an identical prefix is indistinguishable from the same
+memory having taken that path. Explicit timestamps remain caller
+attestations (no wall-clock anchor), bounded only by the
+as-of/future refusals above. Differencing safety is per report:
+two released reports taken at different times can still be
+differenced against each other (resolved counts only grow, so a
+cell cannot fall below the floor between reports at the same
+floor, but a single new outcome between two released aggregates
+is visible in the delta, as with any aggregate release).
 """
 from __future__ import annotations
 
@@ -79,10 +117,15 @@ _RECORD_KEYS = {"seq", "event", "at", "prediction_id", "prediction",
                 "prev_hash", "hash"}
 _PREDICTION_KEYS = {"id", "statement", "confidence", "source",
                     "kind", "ref_id", "created_at",
-                    "fact_asserted_at"}
-# Pre-binding logs carry no fact_asserted_at; they still load
-# (normalised to None) rather than failing on old history.
-_LEGACY_PREDICTION_KEYS = _PREDICTION_KEYS - {"fact_asserted_at"}
+                    "fact_asserted_at", "fact_record_hash"}
+# Pre-binding logs carry no fact_asserted_at and/or no
+# fact_record_hash (N3); they still load (normalised to None)
+# rather than failing on old history. An unbound fact prediction
+# (fact_record_hash None) loads but refuses to resolve.
+_LEGACY_PREDICTION_KEY_SETS = (
+    _PREDICTION_KEYS - {"fact_asserted_at"},
+    _PREDICTION_KEYS - {"fact_record_hash"},
+    _PREDICTION_KEYS - {"fact_asserted_at", "fact_record_hash"})
 _CLAIM_KEYS = {"id", "action", "claim_type", "statement",
                "required_evidence", "evidence", "created_at"}
 _ACTION_KEYS = {"id", "actor", "kind", "description", "metadata"}
@@ -134,8 +177,8 @@ def _normalise_ref(ref_id: str) -> str:
 
 def _validate_prediction(prediction) -> None:
     if not isinstance(prediction, dict) \
-            or set(prediction) not in (_PREDICTION_KEYS,
-                                       _LEGACY_PREDICTION_KEYS):
+            or set(prediction) not in ((_PREDICTION_KEYS,)
+                                       + _LEGACY_PREDICTION_KEY_SETS):
         raise ValueError(
             f"prediction must have exactly {sorted(_PREDICTION_KEYS)}")
     if not isinstance(prediction["id"], str) \
@@ -165,6 +208,14 @@ def _validate_prediction(prediction) -> None:
             raise ValueError(
                 "fact prediction created before the fact was "
                 "asserted")
+    fact_record_hash = prediction.get("fact_record_hash")
+    if fact_record_hash is not None:
+        if prediction["kind"] != "fact" \
+                or not isinstance(fact_record_hash, str) \
+                or not _HASH_RE.match(fact_record_hash):
+            raise ValueError(
+                "fact_record_hash is fact-kind only and must be "
+                "sha256 hex")
 
 
 def _rederive_verdict(claim: dict, verdict: dict) -> None:
@@ -366,13 +417,17 @@ class Prediction:
     # Fact predictions only: when the fact was asserted, recorded
     # separately from (never as) the registration/creation time.
     fact_asserted_at: str | None = None
+    # Fact predictions only (N3): assertion record hash of the
+    # bound fact, verified again at resolution. None on legacy
+    # pre-binding records, which refuse to resolve.
+    fact_record_hash: str | None = None
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in (
             "id", "statement", "confidence", "source", "kind",
             "ref_id", "created_at", "status", "outcome",
             "resolved_at", "record_seq", "record_hash",
-            "fact_asserted_at")}
+            "fact_asserted_at", "fact_record_hash")}
 
 
 @dataclass
@@ -383,9 +438,16 @@ class ResolveResult:
     status: str  # resolved | unresolved (attempt not accepted)
 
 
+SUPPRESSED_DIFFERENCING_RISK = "suppressed_differencing_risk"
+
+
 @dataclass(frozen=True)
 class CalibrationReport:
-    status: str  # CALIBRATED | INSUFFICIENT
+    # CALIBRATED (scores released) | INSUFFICIENT (below floor) |
+    # SUPPRESSED_DIFFERENCING_RISK (N1: enough outcomes overall,
+    # but a below-floor partition cell makes every score aggregate
+    # a differencing complement, so counts only).
+    status: str
     resolved: int
     unresolved: int
     attempts: int
@@ -396,6 +458,9 @@ class CalibrationReport:
     by_source: dict
     by_kind: dict
     suggestion: dict | None  # labelled suggestion_not_applied
+    # SUPPRESSED_DIFFERENCING_RISK label when scores are withheld
+    # for differencing safety, else None.
+    suppression: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -405,6 +470,7 @@ class CalibrationReport:
             "ece": self.ece, "bins": [dict(b) for b in self.bins],
             "by_source": self.by_source, "by_kind": self.by_kind,
             "suggestion": self.suggestion,
+            "suppression": self.suppression,
         }
 
 
@@ -482,6 +548,7 @@ class CalibrationStore:
                 _validate_prediction(record["prediction"])
                 prediction = dict(record["prediction"])
                 prediction.setdefault("fact_asserted_at", None)
+                prediction.setdefault("fact_record_hash", None)
                 if prediction["id"] != record["prediction_id"] \
                         or prediction["created_at"] != record["at"]:
                     raise ValueError(
@@ -567,11 +634,11 @@ class CalibrationStore:
         return self._register(
             statement, confidence, source=source, kind=kind,
             ref_id=ref_id, created_at=created_at,
-            fact_asserted_at=None, **kwargs)
+            fact_asserted_at=None, fact_record_hash=None, **kwargs)
 
     def _register(self, statement, confidence, *, source, kind,
                   ref_id, created_at, fact_asserted_at,
-                  **kwargs) -> Prediction:
+                  fact_record_hash, **kwargs) -> Prediction:
         if kwargs:
             raise ValueError(
                 f"unexpected arguments {sorted(kwargs)}: calibration "
@@ -604,7 +671,8 @@ class CalibrationStore:
             "id": f"pred-{pred_count:06d}", "statement": statement,
             "confidence": confidence, "source": source, "kind": kind,
             "ref_id": ref_id, "created_at": created_at,
-            "fact_asserted_at": fact_asserted_at}
+            "fact_asserted_at": fact_asserted_at,
+            "fact_record_hash": fact_record_hash}
         self._log.append({
             "event": "prediction", "at": created_at,
             "prediction_id": prediction["id"],
@@ -630,10 +698,19 @@ class CalibrationStore:
 
         Creation time is registration time (default now), never
         backdated to ``fact.asserted_at`` -- that is recorded
-        separately as ``fact_asserted_at``. An explicit
-        ``created_at`` before the fact was asserted is refused;
-        explicit timestamps remain caller attestations, as
-        everywhere in this runtime (no wall-clock anchor)."""
+        separately as ``fact_asserted_at``. Confidence is bound
+        as-of creation (N2): an explicit ``created_at`` before the
+        fact's latest confidence-affecting event in this memory
+        (assertion, or any corroboration -- including
+        corroborate-while-superseding records naming this fact)
+        is refused, because the recorded confidence is the
+        CURRENT derived value and backdating it would claim it
+        was held before it was earned. A future ``created_at``
+        is refused likewise. The assertion ``record_hash`` is
+        recorded as ``fact_record_hash`` for resolve-time binding
+        (N3). Explicit timestamps otherwise remain caller
+        attestations, as everywhere in this runtime (no
+        wall-clock anchor beyond the future refusal)."""
         if kwargs:
             raise ValueError(f"unexpected arguments {sorted(kwargs)}")
         if type(fact) is not MemoryFact:
@@ -670,18 +747,47 @@ class CalibrationStore:
         created_at = created_at or now_iso()
         if not _is_iso_ts(created_at):
             raise ValueError("created_at must be an ISO timestamp")
-        if datetime.fromisoformat(created_at) < datetime.fromisoformat(
-                stored.asserted_at):
+        created_dt = datetime.fromisoformat(created_at)
+        if created_dt < datetime.fromisoformat(stored.asserted_at):
             raise ValueError(
                 "fact prediction cannot be created before the "
                 "fact was asserted")
+        # N2: confidence as-of creation. The derived confidence
+        # being recorded includes every corroboration already in
+        # this memory; a created_at before the latest such event
+        # would backdate confidence that had not been earned yet
+        # at that time (e.g. asserted 0.5 at T0, corroborated to
+        # 0.8 at T1, registered created_at=T0 recording 0.8).
+        latest_event = datetime.fromisoformat(stored.asserted_at)
+        for record in memory.audit_trail():
+            if record.get("fact_id") == stored.id \
+                    and record.get("id") != stored.id \
+                    and record.get("kind") in ("corroborate",
+                                               "supersede"):
+                at = record.get("asserted_at")
+                if _is_iso_ts(at):
+                    latest_event = max(
+                        latest_event, datetime.fromisoformat(at))
+        if created_dt < latest_event:
+            raise ValueError(
+                "fact prediction created_at predates the fact's "
+                "latest confidence-affecting event "
+                f"({latest_event.isoformat()}): refusing to "
+                "backdate the current derived confidence to a "
+                "time before it was earned")
+        if created_dt > datetime.fromisoformat(now_iso()):
+            raise ValueError(
+                "fact prediction created_at is in the future: "
+                "registration time is creation time, and current "
+                "confidence cannot be bound to a future creation")
         return self._register(
             f"{stored.subject} {stored.predicate} is "
             f"{stored.value!r}",
             _check_confidence(stored.confidence),
             source=stored.source, kind="fact", ref_id=stored.id,
             created_at=created_at,
-            fact_asserted_at=stored.asserted_at)
+            fact_asserted_at=stored.asserted_at,
+            fact_record_hash=stored.record_hash)
 
     def resolve(self, prediction_id, outcome, *, source,
                 evidence=None, evidence_data=None,
@@ -793,8 +899,16 @@ class CalibrationStore:
         superseded -> false, trusted -> true, contested/unverified
         refuses (the outcome is not known yet). Still gate-judged
         with resolver-supplied outcome evidence. The memory must
-        be a real SemanticMemory holding the same fact (statement
-        and source binding), not another store reusing the id."""
+        be a real SemanticMemory holding the SAME fact record
+        bound at registration (N3): the fact's assertion
+        ``record_hash`` (and asserted_at/statement/source) must
+        match the recorded binding, so a foreign memory reusing
+        the id/triple/source with a different assertion record
+        refuses. Corroboration and supersession append new
+        records and leave the assertion record hash unchanged,
+        so legitimate status transitions of the bound fact still
+        resolve. Legacy pre-binding predictions carry no
+        ``fact_record_hash`` and refuse fail-closed."""
         if type(memory) is not SemanticMemory:
             raise ValueError(
                 "resolve_fact_prediction requires a SemanticMemory")
@@ -810,6 +924,23 @@ class CalibrationStore:
         if fact is None:
             raise ValueError(
                 f"fact {prediction['ref_id']} not in semantic memory")
+        bound_hash = prediction.get("fact_record_hash")
+        if bound_hash is None:
+            raise ValueError(
+                "fact prediction carries no fact_record_hash "
+                "binding (legacy pre-binding record); refusing to "
+                "resolve against an unverifiable memory")
+        if fact.record_hash != bound_hash:
+            raise ValueError(
+                "fact in this memory does not match the assertion "
+                "record bound at registration (record_hash "
+                "mismatch); refusing to resolve against a "
+                "foreign memory reusing the fact id")
+        if prediction.get("fact_asserted_at") is not None \
+                and fact.asserted_at != prediction["fact_asserted_at"]:
+            raise ValueError(
+                "fact in this memory does not match the fact "
+                "prediction's asserted_at binding")
         if prediction["statement"] != (
                 f"{fact.subject} {fact.predicate} is {fact.value!r}") \
                 or prediction["source"] != fact.source:
@@ -846,7 +977,8 @@ class CalibrationStore:
             outcome=entry["outcome"],
             resolved_at=entry["resolved_at"],
             record_seq=entry["seq"], record_hash=entry["hash"],
-            fact_asserted_at=p.get("fact_asserted_at"))
+            fact_asserted_at=p.get("fact_asserted_at"),
+            fact_record_hash=p.get("fact_record_hash"))
 
     def predictions(self) -> list[Prediction]:
         return [self.get(pid)
@@ -857,8 +989,19 @@ class CalibrationStore:
         """Calibration report. ``min_resolved`` may only RAISE the
         floor above MIN_RESOLVED, never lower it (S2-4): a smaller
         value is clamped to MIN_RESOLVED and the report carries
-        the effective floor. Groups and bins below the floor
-        expose counts only (S2-5)."""
+        the effective floor.
+
+        Floor-safe release (N1): withholding only a below-floor
+        cell still leaks it by differencing against the overall
+        and above-floor complements (21*overall - 20*alice =
+        bob), across by_source/by_kind/bins/overall in any
+        combination. So if any non-empty cell in any of those
+        partitions is below the floor, every score aggregate is
+        withheld (overall, all subgroups, bins, suggestions),
+        counts only, status SUPPRESSED_DIFFERENCING_RISK labelled
+        ``suppressed_differencing_risk``. Scores release only
+        when all non-empty cells in all partitions meet the
+        floor; empty bins do not trigger suppression."""
         if type(min_resolved) is not int or min_resolved < 1:
             raise ValueError("min_resolved must be a positive int")
         floor = max(MIN_RESOLVED, min_resolved)
@@ -875,52 +1018,84 @@ class CalibrationStore:
                 brier=None, ece=None, bins=(), by_source={},
                 by_kind={}, suggestion=None)
         brier, ece, bins = _metrics(pairs)
-        # Withhold per-bin scores below the floor; the aggregate
-        # Brier/ECE above are computed over >= floor outcomes.
-        for b in bins:
-            if b["count"] < floor:
-                b["mean_predicted"] = None
-                b["observed_frequency"] = None
-                b["gap"] = None
 
-        def breakdown(key: str) -> dict:
+        def groups_for(key: str) -> dict[str, list]:
             groups: dict[str, list] = {}
             for e in resolved:
                 groups.setdefault(e["prediction"][key], []).append(
                     (e["prediction"]["confidence"], e["outcome"]))
+            return groups
+
+        source_groups = groups_for("source")
+        kind_groups = groups_for("kind")
+        # N1 differencing check over EVERY released partition:
+        # a single non-empty below-floor cell anywhere makes the
+        # overall and every above-floor complement a differencing
+        # key for it, so no score aggregate may release.
+        suppressed = (
+            any(len(g) < floor for g in source_groups.values())
+            or any(len(g) < floor for g in kind_groups.values())
+            or any(0 < b["count"] < floor for b in bins))
+        if suppressed:
+            for b in bins:
+                b["mean_predicted"] = None
+                b["observed_frequency"] = None
+                b["gap"] = None
+                b["status"] = SUPPRESSED_DIFFERENCING_RISK
+            brier = ece = None
+        else:
+            for b in bins:
+                b["status"] = ("CALIBRATED" if b["count"] >= floor
+                               else "INSUFFICIENT")
+
+        def breakdown(groups: dict[str, list]) -> dict:
             out = {}
             for name in sorted(groups):
-                if len(groups[name]) >= floor:
+                if suppressed:
+                    # Counts only, above-floor groups included:
+                    # their scores are the differencing complement
+                    # that would recover the below-floor cell.
+                    out[name] = {
+                        "resolved": len(groups[name]),
+                        "brier": None, "ece": None,
+                        "status": SUPPRESSED_DIFFERENCING_RISK}
+                else:
                     g_brier, g_ece, _ = _metrics(groups[name])
                     out[name] = {
                         "resolved": len(groups[name]),
                         "brier": g_brier, "ece": g_ece,
                         "status": "CALIBRATED"}
-                else:
-                    out[name] = {
-                        "resolved": len(groups[name]),
-                        "brier": None, "ece": None,
-                        "status": "INSUFFICIENT"}
             return out
 
         suggestion = {
             "label": "suggestion_not_applied",
-            "note": "observed frequency per bin at or above the "
-                    "minimum-n floor; never auto-applied to fact "
-                    "confidence",
+            "note": ("suppressed_differencing_risk: a below-floor "
+                     "partition cell makes bin frequencies "
+                     "recoverable by differencing, so no suggested "
+                     "confidence is released; never auto-applied "
+                     "to fact confidence"
+                     if suppressed else
+                     "observed frequency per bin at or above the "
+                     "minimum-n floor; never auto-applied to fact "
+                     "confidence"),
             "bins": [
                 {"lo": b["lo"], "hi": b["hi"], "count": b["count"],
-                 "suggested_confidence": b["observed_frequency"]
-                 if b["count"] >= floor else None}
+                 "suggested_confidence": None if suppressed
+                 else b["observed_frequency"]}
                 for b in bins],
         }
         return CalibrationReport(
-            status="CALIBRATED", resolved=len(resolved),
+            status=("SUPPRESSED_DIFFERENCING_RISK" if suppressed
+                    else "CALIBRATED"),
+            resolved=len(resolved),
             unresolved=len(entries) - len(resolved),
             attempts=state["attempts"], min_resolved=floor,
             brier=brier, ece=ece, bins=tuple(bins),
-            by_source=breakdown("source"), by_kind=breakdown("kind"),
-            suggestion=suggestion)
+            by_source=breakdown(source_groups),
+            by_kind=breakdown(kind_groups),
+            suggestion=suggestion,
+            suppression=(SUPPRESSED_DIFFERENCING_RISK
+                         if suppressed else None))
 
     def anchor(self) -> tuple[int, str]:
         return self._log.anchor()

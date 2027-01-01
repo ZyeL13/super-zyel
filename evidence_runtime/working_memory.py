@@ -47,7 +47,9 @@ alone, exactly like every other store here.
 """
 from __future__ import annotations
 
+import copy
 import math
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -56,6 +58,7 @@ from pathlib import Path
 from ._eventlog import EventLog, check_chain_record
 from .memory import SemanticMemory
 from .schema import GENESIS, EvidenceRef, canonical, now_iso
+from .self_improve import _atomic_write
 
 ITEM_KINDS = ("goal", "hypothesis", "observation", "open_question",
               "decision_pending")
@@ -177,6 +180,68 @@ def _check_claim(claim) -> dict | None:
 def _claim_equal(a, b) -> bool:
     """Canonical equality: 1, 1.0, and True are distinct values."""
     return canonical(a) == canonical(b)
+
+
+def _snapshot_store_file(path: Path | None) -> dict:
+    """Pre-promote snapshot of a store file (audit 8900ae7 N4):
+    existence, exact bytes, and mode, so a failed promote can
+    restore the file byte-for-byte. Callers pre-flight the
+    symlink guards first; a symlinked path here is refused
+    rather than followed."""
+    snap = {"path": path, "existed": False, "bytes": None,
+            "mode": None}
+    if path is None:
+        return snap
+    if path.is_symlink():
+        raise ValueError(f"refusing symlinked store: {path}")
+    if path.exists():
+        snap["existed"] = True
+        snap["bytes"] = path.read_bytes()
+        snap["mode"] = path.stat().st_mode & 0o7777
+    return snap
+
+
+def _restore_store_file(snap: dict, *,
+                        unlink_symlink: bool) -> None:
+    """Restore a snapshotted store file. ``unlink_symlink``
+    is set only for the semantic store, whose pre-promote
+    state promote() owns restoring: a symlink swapped in
+    during the failed promote is removed and the original
+    bytes rewritten atomically (never written through). A
+    symlinked parent dir is never written through; that
+    raises so the caller can report rollback failure instead
+    of claiming atomicity it did not achieve."""
+    path = snap["path"]
+    if path is None:
+        return
+    if not snap["existed"]:
+        if path.is_symlink():
+            if unlink_symlink:
+                path.unlink()
+            return
+        if path.exists():
+            path.unlink()
+        return
+    if not path.is_symlink() and path.exists() \
+            and path.read_bytes() == snap["bytes"]:
+        if (path.stat().st_mode & 0o7777) != snap["mode"]:
+            os.chmod(path, snap["mode"])
+        return
+    if path.parent.is_symlink():
+        raise ValueError(
+            f"refusing rollback through symlinked dir: "
+            f"{path.parent}")
+    if path.is_symlink():
+        if not unlink_symlink:
+            return
+        path.unlink()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        raise ValueError(
+            f"refusing rollback through symlinked dir: "
+            f"{path.parent}")
+    _atomic_write(path, snap["bytes"])
+    os.chmod(path, snap["mode"])
 
 
 def _validate_item(item) -> None:
@@ -606,13 +671,25 @@ class WorkingMemory:
         declared claim / item source; any mismatch is refused and
         an item with no declared claim cannot promote.
 
-        Atomicity (S2-3): everything the resolution needs --
-        monotonic timestamp, item active and not due, binding,
-        evidence shape -- is validated BEFORE ``assert_fact``, so a
-        refused/failed promotion leaves semantic memory unchanged
-        and a retry is the first promotion, never corroboration of
-        a leaked fact. A second promote of a resolved item is
-        refused by the status check.
+        Atomicity (S2-3, audit 8900ae7 N4): everything the
+        resolution needs -- monotonic timestamp, item active
+        and not due, binding, evidence shape, and both store
+        paths' symlink/regular-file guards -- is validated
+        BEFORE ``assert_fact``. Validation alone is not
+        atomicity, though: an IO/save failure can still land
+        after the assert (working log symlink-swapped or
+        unwritable at resolution time, semantic save failing
+        mid-assert). So both stores are snapshotted before
+        the assert and ANY failure after it rolls semantic
+        memory back -- in-memory records, ledger receipts,
+        and the store file byte-for-byte -- and restores the
+        working log if its records changed. A raised promote
+        therefore leaves semantic memory unchanged and a
+        retry is the first promotion, never corroboration of
+        a leaked fact. If rollback itself fails, that is
+        raised loudly instead of claiming atomicity. A second
+        promote of a resolved item is refused by the status
+        check.
 
         Without recognised evidence the result is unverified and
         the item stays active. A contested landing also leaves the
@@ -692,15 +769,68 @@ class WorkingMemory:
         # semantic memory untouched.
         self._refuse_if_due(item_id, state, actor=item["source"],
                             at=at, verb="promote")
-        result = memory.assert_fact(
-            declared["subject"], declared["predicate"],
-            declared["value"], source=item["source"],
-            evidence=evidence_list, evidence_data=evidence_data,
-            asserted_at=at)
-        if result.fact is not None and result.fact.status == "trusted":
-            self._close("resolve", item_id, actor=item["source"],
-                        reason=f"promoted:{result.fact.id}", at=at,
-                        _promoted=True)
+        # N4 pre-flight: a working log (or semantic store)
+        # symlink-swapped / replaced since add() refuses HERE,
+        # before any semantic side effect, not at resolution
+        # time after the fact has landed.
+        if self._log.path is not None:
+            self._log._guard_path()
+        if memory.path is not None:
+            memory._guard_path()
+        # N4 snapshot: pre-flight cannot close the race (swap
+        # or IO failure between here and the resolution
+        # append), so snapshot both stores and roll back on
+        # any post-assert failure.
+        semantic_snap = {
+            "records": memory.audit_trail(),
+            "receipts": list(memory.ledger.receipts),
+            "file": _snapshot_store_file(memory.path),
+        }
+        working_snap = {
+            "records": self.audit_trail(),
+            "file": _snapshot_store_file(self._log.path),
+        }
+        try:
+            result = memory.assert_fact(
+                declared["subject"], declared["predicate"],
+                declared["value"], source=item["source"],
+                evidence=evidence_list,
+                evidence_data=evidence_data,
+                asserted_at=at)
+            if result.fact is not None \
+                    and result.fact.status == "trusted":
+                self._close("resolve", item_id,
+                            actor=item["source"],
+                            reason=f"promoted:{result.fact.id}",
+                            at=at, _promoted=True)
+        except BaseException as exc:
+            try:
+                memory._records = copy.deepcopy(
+                    semantic_snap["records"])
+                memory.ledger.receipts = list(
+                    semantic_snap["receipts"])
+                _restore_store_file(semantic_snap["file"],
+                                    unlink_symlink=True)
+                # Working log: its append already rolls back
+                # in-memory records on save failure; restore
+                # only if records actually changed (a failure
+                # after a landed append). A symlink-swapped
+                # working path is left in place as tamper
+                # evidence for the operator, never silently
+                # un-swapped.
+                if self._log.records != working_snap["records"]:
+                    self._log.records = copy.deepcopy(
+                        working_snap["records"])
+                    _restore_store_file(working_snap["file"],
+                                        unlink_symlink=False)
+            except BaseException as rollback_exc:
+                raise ValueError(
+                    f"promote failed ({exc!r}) and semantic "
+                    f"rollback also failed ({rollback_exc!r}); "
+                    "semantic memory may contain the promoted "
+                    "fact -- inspect both stores before "
+                    "retrying") from exc
+            raise
         return result
 
     # -- query -----------------------------------------------------------

@@ -350,17 +350,20 @@ def test_s2_5_subgroup_below_floor_counts_only():
     _seed(store, [(0.9, False, "alice")] * 19
           + [(0.9, False, "bob")])
     report = store.report()
-    assert report.status == "CALIBRATED"
-    assert report.brier == 0.81
+    # N1 (8900ae7) supersedes S2-5: below-floor alice/bob cells
+    # suppress ALL score aggregates (overall and the at-floor
+    # kind complement included), counts only.
+    assert report.status == "SUPPRESSED_DIFFERENCING_RISK"
+    assert report.suppression == "suppressed_differencing_risk"
+    assert report.brier is None and report.ece is None
     for group in (report.by_source["alice"],
                   report.by_source["bob"]):
-        assert group["status"] == "INSUFFICIENT"
+        assert group["status"] == "suppressed_differencing_risk"
         assert group["brier"] is None and group["ece"] is None
     assert report.by_source["alice"]["resolved"] == 19
     assert report.by_source["bob"]["resolved"] == 1
-    # The kind group is at the floor: scores shown.
     assert report.by_kind["forecast"]["resolved"] == 20
-    assert report.by_kind["forecast"]["brier"] == 0.81
+    assert report.by_kind["forecast"]["brier"] is None
 
 
 def test_s2_5_bins_below_floor_counts_only_suggestion_aligned():
@@ -368,7 +371,10 @@ def test_s2_5_bins_below_floor_counts_only_suggestion_aligned():
     _seed(store, [(0.1, True, "agent")]
           + [(0.9, True, "agent")] * 19)
     report = store.report()
-    assert report.status == "CALIBRATED"
+    # N1 (8900ae7): below-floor bins suppress every score
+    # aggregate, not just the small bins.
+    assert report.status == "SUPPRESSED_DIFFERENCING_RISK"
+    assert report.brier is None and report.ece is None
     for b in report.bins:
         if b["count"] < MIN_RESOLVED:
             assert b["mean_predicted"] is None

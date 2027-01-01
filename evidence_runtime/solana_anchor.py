@@ -92,7 +92,16 @@ Safety rails:
     by tx signature / checkpoint hash); a holder that lost
     its lock does not write pending state at all, so its
     cleanup cannot clobber the current holder's entry
-    (audit ee34709 S3).
+    (audit ee34709 S3). Merge install is compare-and-swap
+    (audit 8900ae7 N5): rename the live file aside to a
+    claim name, verify the claimed bytes exactly match
+    the merge base, install the merged staging file with
+    os.link (fails instead of clobbering a file that
+    appeared meanwhile), and re-merge on any mismatch, so
+    a pause at any install seam cannot erase another
+    holder's entry. Claim files left by a crash in that
+    window are union-read with the live file and cleaned
+    by the next successful merge.
   * Publish check+send is serialised (audit 269a036 N3): an
     in-process lock per anchoring pubkey, plus a cross-process
     lockfile beside the pending state carrying an ownership
@@ -1024,22 +1033,107 @@ class SolanaAnchorProvider:
                 "refusing pending anchor state through a symlink")
         return path
 
+    @staticmethod
+    def _pending_claim_prefix(path: Path) -> str:
+        return f".{path.name}.claim-"
+
+    @staticmethod
+    def _pending_entries_same(a: dict, b: dict) -> bool:
+        """Same pending entry, ignoring a submitted_at that
+        only one side carries (legacy v1 entries gain one on
+        merge-normalisation; that alone is not a conflict).
+        Two different submitted_at values for an otherwise
+        identical entry are the same submission re-stamped:
+        union keeps the earlier (age bounds stay fail-
+        closed). Any other field difference is a conflict."""
+        strip = lambda e: {k: v for k, v in e.items()
+                           if k != "submitted_at"}
+        return strip(a) == strip(b)
+
+    def _union_pending_entries(self, into: dict,
+                               extra: dict) -> dict:
+        for seq, entry in extra.items():
+            current = into.get(seq)
+            if current is None:
+                into[seq] = dict(entry)
+            elif not self._pending_entries_same(current, entry):
+                raise SolanaAnchorError(
+                    f"conflicting pending entries for seq {seq} "
+                    "across pending state files; refusing to "
+                    "publish over either -- reconcile manually")
+            elif "submitted_at" in entry and (
+                    "submitted_at" not in current
+                    or entry["submitted_at"]
+                    < current["submitted_at"]):
+                into[seq] = dict(entry)
+        return into
+
+    def _read_pending_state(self):
+        """(path_raw_or_None, {seq: entry}, [claim_paths]).
+
+        Entries are the UNION of the live pending file and
+        any merge-claim files beside it (audit 8900ae7 N5):
+        a merge renames the live file aside to a claim name
+        before installing its merged successor, so a crash
+        or pause in that window leaves entries only in the
+        claim file. Union-reading claims means those entries
+        are never treated as "nothing pending" (no double
+        fee) and the next merge incorporates and cleans
+        them. A symlinked/corrupt/conflicting claim refuses
+        fail-closed, exactly like a corrupt live file."""
+        path = self._pending_guard_path()
+        raw = None
+        entries: dict[int, dict] = {}
+        if path.exists():
+            try:
+                raw = path.read_bytes()
+            except OSError as exc:
+                raise SolanaAnchorError(
+                    f"pending anchor state unreadable: {exc}") \
+                    from None
+            entries = self._parse_pending_raw(raw)
+        claims = []
+        prefix = self._pending_claim_prefix(path)
+        try:
+            children = sorted(path.parent.iterdir())
+        except OSError as exc:
+            raise SolanaAnchorError(
+                f"pending anchor state dir unreadable: {exc}") \
+                from None
+        for child in children:
+            if not child.name.startswith(prefix):
+                continue
+            if child.is_symlink() or not child.is_file():
+                raise SolanaAnchorError(
+                    "refusing pending merge-claim that is not "
+                    f"a regular file: {child.name}")
+            try:
+                claim_raw = child.read_bytes()
+            except OSError as exc:
+                raise SolanaAnchorError(
+                    "pending merge-claim unreadable: "
+                    f"{exc}") from None
+            self._union_pending_entries(
+                entries, self._parse_pending_raw(claim_raw))
+            claims.append(child)
+        if len(entries) > MAX_PENDING_ENTRIES:
+            raise SolanaAnchorError(
+                "pending anchor state exceeds entry cap")
+        return raw, entries, claims
+
     def _read_pending_entries(self):
         """(raw_bytes_or_None, {seq: entry}) from disk, shape-
         validated fail-closed. Corrupted/mismatched state is
         never treated as "nothing pending" (audit 269a036
         N2). Age/height tamper bounds live in _load_pending;
         merge-writes re-read through here so they preserve
-        entries another holder persisted meanwhile (S3)."""
-        path = self._pending_guard_path()
-        if not path.exists():
-            return None, {}
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise SolanaAnchorError(
-                f"pending anchor state unreadable: {exc}") \
-                from None
+        entries another holder persisted meanwhile (S3).
+        Entries union live file + merge-claim leftovers
+        (N5); see _read_pending_state."""
+        raw, entries, _claims = self._read_pending_state()
+        return raw, entries
+
+    def _parse_pending_raw(self, raw: bytes) -> dict:
         if len(raw) > 1024 * 1024:
             raise SolanaAnchorError(
                 "pending anchor state exceeds size cap")
@@ -1123,7 +1217,7 @@ class SolanaAnchorProvider:
                     "cluster genesis; refusing to publish over "
                     "it")
             entries[entry["seq"]] = dict(entry)
-        return raw, entries
+        return entries
 
     def _pending_entry_to_record(self, entry: dict) -> dict:
         return {
@@ -1215,11 +1309,30 @@ class SolanaAnchorProvider:
         an aborting holder must not clobber the current
         holder's entries; with ``require_lock`` (pre-send
         persist) that loss raises instead, aborting before
-        any fee. A compare-and-retry loop re-reads the file
-        just before the atomic replace and re-merges if it
-        changed under us. Returns False only when a
-        non-required write was skipped on lock loss (the
-        entry stays for later reconciliation, fail-closed).
+        any fee. Returns False only when a non-required
+        write was skipped on lock loss (the entry stays for
+        later reconciliation, fail-closed).
+
+        Install is compare-and-swap, never an unconditional
+        replace over the live path (audit 8900ae7 N5: a
+        holder pausing between its final compare-read and
+        os.replace let a stealer persist seq2, then erased
+        it). Each attempt: union-read live file + merge-
+        claim leftovers, merge, write the merged state to a
+        private staging file, atomically rename the live
+        file aside to a unique claim name and verify the
+        claimed bytes exactly match the base live file
+        (any change -- entries added or removed -- means
+        re-merge, claim kept for the union read), then
+        install staging with os.link -- which fails rather than clobbering if a new live
+        file appeared in the window, again re-merging.
+        Only after a successful install are the claim files
+        this merge incorporated unlinked (before that, a
+        crash leaves them union-readable, so no entry is
+        lost; after it, keeping them would resurrect
+        removed entries). A pause at any seam -- staging
+        replace, rename-aside, link -- therefore re-merges
+        the other holder's entries instead of erasing them.
         """
         upserts = upserts or {}
         removals = removals or {}
@@ -1260,8 +1373,8 @@ class SolanaAnchorProvider:
             return False
         path = self._pending_guard_path()
         import tempfile
-        for _attempt in range(3):
-            raw, disk = self._read_pending_entries()
+        for _attempt in range(8):
+            raw, disk, claims = self._read_pending_state()
             # Normalize legacy entries (submitted_at filled)
             # so a preserved entry stays valid in v2 shape.
             merged = {
@@ -1278,6 +1391,11 @@ class SolanaAnchorProvider:
                 entry = self._pending_record_to_entry(seq, record)
                 current = merged.get(seq)
                 if current is not None and current != entry:
+                    # A prior attempt may have renamed the
+                    # live file aside; put a claim back so
+                    # the conflicting state sits at the
+                    # canonical path, not only in a claim.
+                    self._restore_pending_claim(path, claims)
                     raise SolanaAnchorError(
                         f"conflicting submitted-unconfirmed "
                         f"pending entry for seq {seq} on disk "
@@ -1296,6 +1414,11 @@ class SolanaAnchorProvider:
             fd, tmp = tempfile.mkstemp(
                 dir=str(path.parent),
                 prefix=".anchor-pending-", suffix=".tmp")
+            staging = path.parent / (
+                ".anchor-pending-stage-"
+                + secrets.token_hex(8))
+            claim = None
+            installed = False
             try:
                 os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "wb") as fh:
@@ -1304,8 +1427,78 @@ class SolanaAnchorProvider:
                     os.fsync(fh.fileno())
                 if handle is not None and \
                         not self._lock_ownership_valid(handle):
-                    # Lost the lock mid-write: do not replace.
-                    os.unlink(tmp)
+                    # Lost the lock mid-write: do not install.
+                    if require_lock:
+                        raise SolanaAnchorError(
+                            "publish lock ownership lost "
+                            "during pending persist; aborting "
+                            "before any fee")
+                    return False
+                # Stage under a private unique name. This
+                # replace never targets the live path, so a
+                # pause here (stealer persists meanwhile) is
+                # caught by the claim verification / link
+                # below and re-merged, not clobbered (N5).
+                os.replace(tmp, staging)
+                tmp = None
+                os.chmod(staging, 0o600)
+                # Rename the live file aside and verify what
+                # we actually claimed matches our merge base.
+                claim = path.parent / (
+                    self._pending_claim_prefix(path)
+                    + secrets.token_hex(8))
+                try:
+                    os.rename(path, claim)
+                except FileNotFoundError:
+                    claim = None
+                if claim is not None:
+                    if not claim.exists() \
+                            and not claim.is_symlink():
+                        # Another holder incorporated and
+                        # cleaned our claim; its installed
+                        # state is the new base. Re-merge.
+                        continue
+                    if claim.is_symlink() \
+                            or not claim.is_file():
+                        raise SolanaAnchorError(
+                            "pending anchor state was swapped "
+                            "for a non-regular file during "
+                            "merge; refusing to publish over "
+                            "it (claim left for inspection)")
+                    try:
+                        claimed_raw = claim.read_bytes()
+                    except FileNotFoundError:
+                        continue
+                    if claimed_raw != raw:
+                        # Live file changed after our base
+                        # read -- entries added OR removed by
+                        # another holder. A subset check would
+                        # resurrect their removals, so require
+                        # exact equality with the base bytes;
+                        # keep the claim (union-readable; a
+                        # corrupt claim refuses on re-read)
+                        # and re-merge.
+                        continue
+                elif raw is not None:
+                    # Live file vanished / was renamed aside
+                    # by another holder after our base read;
+                    # its entries are union-readable in their
+                    # claim. Re-merge rather than installing
+                    # over a base that no longer exists.
+                    continue
+                if handle is not None and \
+                        not self._lock_ownership_valid(handle):
+                    # Lost the lock after rename-aside:
+                    # restore the claimed file if the live
+                    # path is still absent, else leave the
+                    # claim union-readable. Install nothing.
+                    if claim is not None:
+                        try:
+                            os.link(claim, path)
+                            os.unlink(claim)
+                            claim = None
+                        except OSError:
+                            pass
                     if require_lock:
                         raise SolanaAnchorError(
                             "publish lock ownership lost "
@@ -1313,38 +1506,72 @@ class SolanaAnchorProvider:
                             "before any fee")
                     return False
                 try:
-                    current_raw = path.read_bytes() \
-                        if path.exists() else None
-                except OSError:
-                    current_raw = object()  # force re-merge
-                if current_raw != raw:
-                    # Changed under us: re-read and re-merge
-                    # rather than clobbering the new state.
-                    os.unlink(tmp)
+                    # No-clobber install: a live file that
+                    # appeared in the rename window (another
+                    # holder's entry) fails the link and is
+                    # re-merged, never erased (N5).
+                    os.link(staging, path)
+                except FileExistsError:
                     continue
-                os.replace(tmp, path)
+                installed = True
                 os.chmod(path, 0o600)
+                # Incorporated claims are unlinked only now:
+                # earlier would lose entries on crash, later
+                # would resurrect removed entries via the
+                # union read. Unlink failure is fail-closed
+                # (entries reappear for reconciliation).
+                for incorporated in claims + (
+                        [claim] if claim is not None else []):
+                    try:
+                        os.unlink(incorporated)
+                    except OSError:
+                        pass
+                claim = None
             except SolanaAnchorError:
                 raise
             except OSError as exc:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
                 raise SolanaAnchorError(
                     f"pending anchor state unwritable: {exc}; "
                     "refusing to send without a persisted "
                     "pending record") from None
+            finally:
+                for leftover in (tmp, staging):
+                    if leftover is not None:
+                        try:
+                            os.unlink(leftover)
+                        except OSError:
+                            pass
+            if not installed:
+                continue
             self._pending = {
                 seq: self._pending_entry_to_record(entry)
                 for seq, entry in merged.items()}
             for seq, record in upserts.items():
                 self._pending[seq] = dict(record)
             return True
+        self._restore_pending_claim(path, claims)
         raise SolanaAnchorError(
             "pending anchor state kept changing under merge; "
             "refusing to publish over concurrently-written "
             "pending state")
+
+    @staticmethod
+    def _restore_pending_claim(path: Path, claims) -> None:
+        """Best-effort: if a failed/exhausted merge left the
+        live path absent with entries only in claim files,
+        link one claim back to the live path (no-clobber).
+        Remaining claims stay union-readable; internal reads
+        union either way, this just returns state to the
+        canonical location where possible."""
+        if path.exists() or path.is_symlink():
+            return
+        for claim in claims:
+            try:
+                os.link(claim, path)
+                os.unlink(claim)
+                return
+            except OSError:
+                continue
 
     def _clear_pending(self, seq: int, *,
                        tx_signature: str | None = None,

@@ -388,11 +388,18 @@ def test_bins_edges_and_breakdown():
                       evidence_data={f"ev:{i}": REPORT},
                       resolved_at=T1)
     report = store.report()
-    assert report.status == "CALIBRATED"
-    assert report.ece == 0.0
+    # N1 (8900ae7) supersedes S2-5 counts-only-per-cell: alice/bob
+    # and both bins are below the floor, so releasing overall ECE
+    # or any complement score would difference-recover a
+    # below-floor cell. All scores withheld, counts stay.
+    assert report.status == "SUPPRESSED_DIFFERENCING_RISK"
+    assert report.suppression == "suppressed_differencing_risk"
+    assert report.brier is None and report.ece is None
     assert report.bins[5]["count"] == 10
-    # Bins/groups below the min-n floor expose counts only (S2-5).
+    assert report.bins[9]["count"] == 10
     assert report.bins[9]["observed_frequency"] is None
-    assert report.by_source["alice"]["status"] == "INSUFFICIENT"
+    assert report.by_source["alice"]["status"] == \
+        "suppressed_differencing_risk"
     assert report.by_source["alice"]["brier"] is None
     assert report.by_kind["forecast"]["resolved"] == 20
+    assert report.by_kind["forecast"]["brier"] is None

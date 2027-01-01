@@ -244,10 +244,17 @@ Original data stays off-chain, encrypted, access-controlled.
    and/or every T seconds, optional anchoring) invoked by an
    external scheduler — a runner, not a daemon — with a
    hash-chained run history, labelled heartbeat checkpoints on
-   time-due no-change ticks, pending-anchor retry that never
-   loses a checkpoint, crash reconciliation that adopts
-   checkpoint files the state never recorded instead of
-   minting duplicate seqs, and an ownership-token tick lock.
+   time-due no-change ticks, bounded seq-ordered anchor
+   publishes with pending retry that never loses a checkpoint,
+   and crash reconciliation that adopts a checkpoint file the
+   state never recorded only when the configured signer signed
+   it and its store commitments are continuous with the
+   previous checkpoint and the workspace — unsigned,
+   wrong-signer, or fabricated orphans are refused, never
+   anchored or baselined. Anchored status is credited only
+   from the recognised provider with verified evidence;
+   state-replayed claims are labelled state-claimed and
+   re-verified before suppressing a retry.
    Cadence state is not itself a checkpointed store (it records
    checkpoints; committing to it from inside one would be
    circular). Proof bundles (full

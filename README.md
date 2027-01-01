@@ -440,9 +440,17 @@ the failure is recorded immediately, the checkpoint joins a pending
 queue with bounded attempts and backoff, and later ticks retry it —
 one poisoned pending cannot starve the rest. Enabling anchoring
 late queues previously unanchored checkpoints instead of silently
-skipping them. Concurrent ticks are serialised by an
-ownership-token lockfile with rename-and-check release; exactly one
-wins, the other returns `locked` and records nothing. Backdated and
+skipping them. Concurrent ticks are serialised by a kernel flock on the lockfile
+(a paused holder cannot be stale-stolen into a double publish;
+ownership is revalidated before every publish and state append);
+exactly one wins, the other returns `locked` and records nothing.
+Checkpoint creation is durable in state before any publish, queued
+seqs are fetch-verified before republishing, and every
+non-confirming outcome — including `submitted-unconfirmed` — counts
+toward the attempt bound. Baseline stores and checkpoint creation
+time are derived from the checkpoint file, never trusted from the
+unsigned state. Retire/rotation passthrough config is idempotent
+across ticks. Backdated and
 far-future ticks are refused, and a skipped tick cannot poison the
 monotonic baseline. Every supplied anchor/signer option either takes
 effect or is refused at construction; `retire_stores` and

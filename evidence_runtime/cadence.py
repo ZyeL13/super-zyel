@@ -81,11 +81,12 @@ Semantics, fail-closed throughout:
   through cadence (F14); coverage *expansion* vs the previous
   checkpoint remains impossible by checkpoint design and fails
   loudly at mint time with that explanation.
-- Ticks are serialised by an ownership-token lockfile
-  (heartbeat via the held fd, rename-and-check steal of a stale
-  lock including unparseable/empty ones (F12), rename-and-check
-  release that cannot unlink a successor's lock (F11)). A
-  concurrent tick returns ``locked`` and records nothing.
+- Ticks are serialised by a kernel flock on the lockfile
+  (audit A1/A2): a paused holder cannot be stale-stolen into a
+  double publish, release is fd close and cannot orphan a
+  successor, and ownership is revalidated (fencing) before
+  every publish and state append. A concurrent tick returns
+  ``locked`` and records nothing.
 
 Honest limits: cadence state is not itself a checkpointed store
 (circular); its hash chain is tamper-evident against an
@@ -96,6 +97,7 @@ double acknowledgement; no cadence path enables it.
 """
 from __future__ import annotations
 
+import fcntl
 import math
 import os
 import re
@@ -174,6 +176,35 @@ def _parse_iso(value) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _bounded_number(value, *, lo, hi, exclusive_lo=False):
+    """Finite number within bounds; huge ints raise ValueError,
+    never OverflowError (audit A10)."""
+    if type(value) not in (int, float) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number):
+        return None
+    if number < lo or (exclusive_lo and number == lo) or number > hi:
+        return None
+    return number
+
+
+def _name_tuple(value, what):
+    """Store-name collection: tuple/list/set of unique non-empty
+    strings. A bare string is refused, never char-split (A10)."""
+    if isinstance(value, str) or not isinstance(
+            value, (tuple, list, set, frozenset)):
+        raise ValueError(f"{what} must be a collection of store names")
+    names = tuple(value)
+    if not all(isinstance(n, str) and n for n in names) \
+            or len(set(names)) != len(names):
+        raise ValueError(f"{what} must be unique store names")
+    return names
+
+
 def _iso(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).isoformat()
 
@@ -201,33 +232,27 @@ class CadencePolicy:
     def __post_init__(self):
         if self.every_n_records is not None and (
                 type(self.every_n_records) is not int
-                or self.every_n_records < 1):
+                or not 1 <= self.every_n_records <= 10**9):
             raise ValueError(
                 "every_n_records must be a positive int or None")
-        if self.every_seconds is not None and (
-                type(self.every_seconds) not in (int, float)
-                or isinstance(self.every_seconds, bool)
-                or not math.isfinite(self.every_seconds)
-                or self.every_seconds <= 0):
+        if self.every_seconds is not None and _bounded_number(
+                self.every_seconds, lo=0, hi=10**9,
+                exclusive_lo=True) is None:
             raise ValueError(
                 "every_seconds must be a positive number or None")
         if type(self.anchor) is not bool:
             raise ValueError("anchor must be a bool")
         if type(self.max_publishes_per_tick) is not int \
-                or self.max_publishes_per_tick < 1:
+                or not 1 <= self.max_publishes_per_tick <= 10**6:
             raise ValueError(
                 "max_publishes_per_tick must be a positive int")
         if type(self.max_anchor_attempts) is not int \
-                or self.max_anchor_attempts < 1:
+                or not 1 <= self.max_anchor_attempts <= 10**6:
             raise ValueError(
                 "max_anchor_attempts must be a positive int")
-        if type(self.anchor_retry_backoff_seconds) \
-                not in (int, float) \
-                or isinstance(self.anchor_retry_backoff_seconds,
-                              bool) \
-                or not math.isfinite(
-                    self.anchor_retry_backoff_seconds) \
-                or self.anchor_retry_backoff_seconds < 0:
+        if _bounded_number(
+                self.anchor_retry_backoff_seconds,
+                lo=0, hi=10**9) is None:
             raise ValueError(
                 "anchor_retry_backoff_seconds must be a "
                 "non-negative number")
@@ -467,10 +492,12 @@ def _replay_inner(records) -> _Derived:
             else:
                 derived.anchored_seqs.discard(rseq)
                 derived.published_seqs.discard(rseq)
-                if status in ("failed", "published_unverified"):
-                    derived.failures[rseq] = \
-                        derived.failures.get(rseq, 0) + 1
-                    derived.last_failure_at[rseq] = at
+                # A5: submitted-unconfirmed counts too; a poison
+                # seq that never confirms is bounded like any
+                # other non-confirming outcome.
+                derived.failures[rseq] = \
+                    derived.failures.get(rseq, 0) + 1
+                derived.last_failure_at[rseq] = at
                 if status == "published_unverified":
                     derived.published_unverified_seqs.add(rseq)
                 pending[rseq] = result["checkpoint_hash"]
@@ -479,10 +506,13 @@ def _replay_inner(records) -> _Derived:
 
 
 class _TickLock:
-    """Ownership-token lockfile: heartbeat through the held fd
-    while held, rename-and-check steal when stale (including
-    unparseable locks, F12), rename-and-check release that
-    cannot unlink a successor's lock (F11)."""
+    """Kernel flock ownership (audit A1/A2): the lock is held
+    by an open fd, so a paused holder cannot be stale-stolen
+    into a double publish and release (close) cannot orphan a
+    successor. The lock file itself is never unlinked (the
+    flock/unlink race would let two holders in); its content
+    is an observability token only. ``stale_seconds`` now only
+    paces the heartbeat mtime refresh."""
 
     def __init__(self, path: Path, *, stale_seconds: float):
         self.path = path
@@ -498,87 +528,29 @@ class _TickLock:
             "acquired_at": _iso(datetime.now(timezone.utc)),
         }).encode("utf-8")
 
-    def _try_create(self) -> bool:
+    def acquire(self) -> bool:
+        if self.path.is_symlink() or self.path.parent.is_symlink():
+            raise ValueError("cadence lock path symlink refused")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path,
+                     os.O_RDWR | os.O_CREAT
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            fd = os.open(self.path,
-                         os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        except FileExistsError:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
             return False
         try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, self._content())
             os.fsync(fd)
         except BaseException:
             os.close(fd)
             raise
-        self._fd = fd  # held: heartbeat + inode identity
+        self._fd = fd
+        self._start_heartbeat()
         return True
-
-    def _read(self) -> tuple[str | None, float, bytes]:
-        try:
-            stat = self.path.stat()
-            raw = self.path.read_bytes()
-        except OSError:
-            return None, 0.0, b""
-        try:
-            token = strict_json(raw).get("token")
-        except (ValueError, AttributeError):
-            token = None
-        return (token if isinstance(token, str) else None,
-                stat.st_mtime, raw)
-
-    @staticmethod
-    def _token_of(raw: bytes) -> str | None:
-        try:
-            token = strict_json(raw).get("token")
-        except (ValueError, AttributeError):
-            return None
-        return token if isinstance(token, str) else None
-
-    def _restore(self, trash: Path) -> None:
-        """Put a moved lock back without clobbering whoever
-        holds the path now. If the path was retaken in the
-        rename window, the moved lock stays as a labelled
-        orphan file rather than deleting the new holder."""
-        try:
-            os.link(trash, self.path)
-        except OSError:
-            return  # path retaken; leave trash labelled on disk
-        trash.unlink(missing_ok=True)
-
-    def acquire(self) -> bool:
-        if self.path.is_symlink() or self.path.parent.is_symlink():
-            raise ValueError("cadence lock path symlink refused")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self._try_create():
-            self._start_heartbeat()
-            return True
-        _token, mtime, raw = self._read()
-        age = time.time() - mtime
-        # F12: stale is stale whether or not the content parses
-        # (empty file from a crash during create included); a
-        # far-future mtime is corrupt, not fresh forever.
-        if -self.stale_seconds <= age <= self.stale_seconds:
-            return False
-        trash = self.path.with_name(
-            f".{self.path.name}.stale-{secrets.token_hex(6)}")
-        try:
-            os.rename(self.path, trash)
-        except OSError:
-            return False
-        try:
-            moved_raw = trash.read_bytes()
-            moved_mtime = trash.stat().st_mtime
-        except OSError:
-            moved_raw, moved_mtime = None, None
-        if moved_raw != raw or moved_mtime != mtime:
-            self._restore(trash)  # not the stale lock we read
-            return False
-        trash.unlink(missing_ok=True)
-        if self._try_create():
-            self._start_heartbeat()
-            return True
-        return False
 
     def _start_heartbeat(self) -> None:
         interval = max(0.05, min(30.0, self.stale_seconds / 3))
@@ -588,8 +560,6 @@ class _TickLock:
                 if self._fd is None:
                     return
                 try:
-                    # Refresh our inode only; a successor's lock
-                    # at the path is never refreshed by us.
                     os.utime(self._fd)
                 except OSError:
                     return
@@ -599,7 +569,18 @@ class _TickLock:
         self._thread.start()
 
     def still_owned(self) -> bool:
-        token, _mtime, _raw = self._read()
+        if self._fd is None:
+            return False
+        try:
+            held = os.fstat(self._fd)
+            at_path = self.path.stat()
+            if (held.st_ino, held.st_dev) != \
+                    (at_path.st_ino, at_path.st_dev):
+                return False
+            raw = self.path.read_bytes()
+            token = strict_json(raw).get("token")
+        except (OSError, ValueError, AttributeError):
+            return False
         return token == self.token
 
     def release(self) -> None:
@@ -607,25 +588,22 @@ class _TickLock:
         if self._thread is not None:
             self._thread.join(timeout=2)
             self._thread = None
-        # F11: rename-and-check. Whatever we moved is examined;
-        # only our own token is deleted, a successor's lock is
-        # restored intact. No check-then-unlink window.
-        trash = self.path.with_name(
-            f".{self.path.name}.release-{secrets.token_hex(6)}")
-        try:
-            os.rename(self.path, trash)
-        except OSError:
-            trash = None
-        if trash is not None:
-            try:
-                moved_token = self._token_of(trash.read_bytes())
-            except OSError:
-                moved_token = None
-            if moved_token == self.token:
-                trash.unlink(missing_ok=True)
-            else:
-                self._restore(trash)
         if self._fd is not None:
+            # Mark released for observability, then close: the
+            # kernel drops the flock. File stays (see class
+            # docstring); a successor's lock is never touched.
+            try:
+                if self.still_owned():
+                    os.ftruncate(self._fd, 0)
+                    os.lseek(self._fd, 0, os.SEEK_SET)
+                    os.write(self._fd, canonical({
+                        "token": self.token, "pid": os.getpid(),
+                        "released_at": _iso(
+                            datetime.now(timezone.utc)),
+                    }).encode("utf-8"))
+                    os.fsync(self._fd)
+            except OSError:
+                pass
             try:
                 os.close(self._fd)
             except OSError:
@@ -678,16 +656,12 @@ class CadenceRunner:
             if path.is_symlink() or path.parent.is_symlink():
                 raise ValueError(
                     f"cadence {what} path symlink refused")
-        if type(lock_stale_seconds) not in (int, float) \
-                or isinstance(lock_stale_seconds, bool) \
-                or not math.isfinite(lock_stale_seconds) \
-                or lock_stale_seconds <= 0:
+        if _bounded_number(lock_stale_seconds, lo=0, hi=10**9,
+                           exclusive_lo=True) is None:
             raise ValueError("lock_stale_seconds must be positive")
         self.lock_stale_seconds = float(lock_stale_seconds)
-        if type(max_future_skew_seconds) not in (int, float) \
-                or isinstance(max_future_skew_seconds, bool) \
-                or not math.isfinite(max_future_skew_seconds) \
-                or max_future_skew_seconds < 0:
+        if _bounded_number(max_future_skew_seconds, lo=0,
+                           hi=10**9) is None:
             raise ValueError(
                 "max_future_skew_seconds must be non-negative")
         self.max_future_skew_seconds = float(
@@ -698,12 +672,13 @@ class CadenceRunner:
         self.accept_unsigned_orphans = accept_unsigned_orphans
         if clock is not None and not callable(clock):
             raise ValueError("clock must be callable")
-        if expected_stores is not None and (
-                isinstance(expected_stores, str)
-                or not all(isinstance(name, str) and name
-                           for name in expected_stores)):
-            raise ValueError(
-                "expected_stores must be store names or None")
+        if expected_stores is not None:
+            expected_stores = _name_tuple(
+                expected_stores, "expected_stores")
+            if not expected_stores:
+                raise ValueError(
+                    "expected_stores must be non-empty store "
+                    "names or None")
         self.expected_stores = expected_stores
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         # F10/F14: validate every supplied option at construction.
@@ -748,12 +723,9 @@ class CadenceRunner:
                 raise ValueError(
                     "rotation_prev_keypair is the same key as "
                     "signer_keypair; no rotation to prove")
-        retire = tuple(retire_stores or ())
-        if not all(isinstance(name, str) and name
-                   for name in retire) \
-                or len(set(retire)) != len(retire):
-            raise ValueError(
-                "retire_stores must be unique store names")
+        retire = _name_tuple(
+            retire_stores if retire_stores is not None else (),
+            "retire_stores")
         self.retire_stores = retire
         self.rotation_prev_keypair = rotation_prev_keypair
         self._signer = {
@@ -798,6 +770,7 @@ class CadenceRunner:
                 "anchor_provider has no publish/publish_record; "
                 "refusing a provider that cannot anchor")
         self._verified_anchored: set = set()  # (seq, hash) F4 cache
+        self._active_lock = None  # fencing token during tick (A1)
         self._log = EventLog(
             self.state_path, label="cadence", replay=_replay)
 
@@ -953,6 +926,31 @@ class CadenceRunner:
                     f"cadence orphan checkpoint seq {seq} "
                     "signature does not verify; refusing adoption")
             registry = self._signer["identity_registry"]
+            if registry is not None and signer["fingerprint"] \
+                    != configured.fingerprint:
+                # A9: rotation-predecessor orphan identity_id is
+                # bound too: it must name a registry identity
+                # holding exactly this fingerprint, or be the
+                # configured identity itself (key rotated).
+                if signer["identity_id"] != self._signer["signer_id"]:
+                    try:
+                        pred_identity = registry.get(
+                            signer["identity_id"])
+                    except Exception as exc:
+                        raise ValueError(
+                            f"cadence orphan seq {seq}: identity "
+                            f"registry check failed: {exc}") from exc
+                    if pred_identity is None \
+                            or pred_identity.fingerprint \
+                            != signer["fingerprint"] \
+                            or "checkpoint_sign" \
+                            not in pred_identity.scopes:
+                        raise ValueError(
+                            f"cadence orphan checkpoint seq {seq} "
+                            "predecessor signer identity_id is "
+                            "not bound to its fingerprint in the "
+                            "configured registry; refusing "
+                            "adoption")
             if registry is not None and signer["fingerprint"] \
                     == configured.fingerprint:
                 try:
@@ -1222,6 +1220,18 @@ class CadenceRunner:
                         != checkpoint["hash"] \
                         or record.get("seq", seq) != seq:
                     return None
+                # A8: a fetched record's own status decides; a
+                # failed record proves absence, submitted is
+                # inconclusive, neither confirms the claim.
+                fetched_status = record.get("status")
+                if fetched_status == "failed":
+                    return False
+                if fetched_status in ("submitted-unconfirmed",
+                                      "published_unverified"):
+                    return None
+                if fetched_status not in (None, "anchored",
+                                          "published"):
+                    return None
                 if self._recognised_provider():
                     if self._evidence_verified(record, checkpoint):
                         self._verified_anchored.add(
@@ -1262,9 +1272,11 @@ class CadenceRunner:
                 outcome="locked", reason="none",
                 detail="another cadence tick holds the lock; "
                        "this tick recorded nothing")
+        self._active_lock = lock
         try:
             return self._tick_locked(moment, lock)
         finally:
+            self._active_lock = None
             lock.release()
 
     def _resolve_now(self, now) -> datetime:
@@ -1287,8 +1299,16 @@ class CadenceRunner:
         max_entries = getattr(self._log, "max_entries", 10_000)
         return max_entries - len(self._log.records)
 
-    def _check_state_capacity(self, events_needed: int) -> None:
-        """F6: refuse before any publish/mint when the state
+    def _event_bytes_estimate(self, commits) -> int:
+        """Upper-bound bytes one state event will occupy: the
+        stores snapshot dominates, detail is capped at 1000
+        chars, one anchor result is bounded. A7: reservation
+        must cover every publish in the tick, not a flat 8KiB."""
+        return len(canonical(commits).encode("utf-8")) + 4096
+
+    def _check_state_capacity(self, events_needed: int,
+                              per_event_bytes: int = 8192) -> None:
+        """F6/A7: refuse before any publish/mint when the state
         cannot record this tick. Loud operator rotation, no
         silent compaction."""
         slots = self._state_slots()
@@ -1297,8 +1317,8 @@ class CadenceRunner:
             if self.state_path.exists() else 0
         if slots < events_needed or (
                 max_bytes is not None
-                and size + 8192 * max(1, events_needed)
-                > max_bytes):
+                and size + per_event_bytes
+                * max(1, events_needed) > max_bytes):
             raise ValueError(
                 "cadence state cap reached ("
                 f"{len(self._log.records)} records, {slots} "
@@ -1314,17 +1334,6 @@ class CadenceRunner:
         self._log = EventLog(
             self.state_path, label="cadence", replay=_replay)
         derived = self._derived()
-        if derived.last_run_at is not None \
-                and moment < derived.last_run_at:
-            raise ValueError(
-                "cadence tick timestamp precedes the last "
-                "recorded run; refusing backdated history "
-                "(monotonic guard)")
-        if derived.last_checkpoint_at is not None \
-                and moment < derived.last_checkpoint_at:
-            raise ValueError(
-                "cadence tick timestamp precedes the last "
-                "checkpoint creation; refusing backdated history")
         files = self._scan_checkpoint_files()
         state_seq = derived.last_checkpoint_seq or 0
         file_seq = max(files) if files else 0
@@ -1339,6 +1348,45 @@ class CadenceRunner:
                 raise ValueError(
                     f"cadence state and checkpoint file disagree "
                     f"on seq {seq} hash; failing closed")
+        # A3: baseline stores and checkpoint creation time are
+        # derived from the checkpoint FILE, never trusted from
+        # the unsigned state. A forged state baseline (length
+        # 999) or created_at (+3650d) cannot suppress/wedge
+        # due decisions; disagreement is labelled.
+        state_forgery_labels = []
+        if state_seq and state_seq in files:
+            file_cp = files[state_seq]
+            file_baseline = {
+                name: {"length": c["length"],
+                       "head_hash": c["head_hash"],
+                       "absent": c["absent"]}
+                for name, c in file_cp["stores"].items()}
+            if derived.baseline_stores != file_baseline:
+                state_forgery_labels.append(
+                    "state baseline disagrees with checkpoint "
+                    f"file seq {state_seq}; baseline derived "
+                    "from the file (state-claimed baseline "
+                    "ignored)")
+            derived.baseline_stores = file_baseline
+            file_created = _parse_iso(file_cp["created_at"])
+            if file_created is not None:
+                if derived.last_checkpoint_at != file_created:
+                    state_forgery_labels.append(
+                        "state checkpoint_created_at disagrees "
+                        f"with checkpoint file seq {state_seq}; "
+                        "creation time derived from the file")
+                derived.last_checkpoint_at = file_created
+        if derived.last_run_at is not None \
+                and moment < derived.last_run_at:
+            raise ValueError(
+                "cadence tick timestamp precedes the last "
+                "recorded run; refusing backdated history "
+                "(monotonic guard)")
+        if derived.last_checkpoint_at is not None \
+                and moment < derived.last_checkpoint_at:
+            raise ValueError(
+                "cadence tick timestamp precedes the last "
+                "checkpoint creation; refusing backdated history")
         stores = collect_workspace_stores(
             self.root, expected_stores=self.expected_stores)
         commits = {}
@@ -1366,10 +1414,16 @@ class CadenceRunner:
                     if adopt_seq > 1 else None
                 orphan_labels[adopt_seq] = self._validate_orphan(
                     files[adopt_seq], prev, stores, moment)
-        # F6 preflight: adoption events + one tick event minimum.
-        self._check_state_capacity(len(orphan_seqs) + 1)
+        # F6/A7 preflight: adoption events + bounded publishes
+        # + creation/result events, reserved at estimated event
+        # size so no publish in this tick can go unrecorded.
+        per_event = self._event_bytes_estimate(commits)
+        worst_events = len(orphan_seqs) \
+            + (self.policy.max_publishes_per_tick
+               if self.policy.anchor else 0) + 2
+        self._check_state_capacity(worst_events, per_event)
 
-        labels: list[str] = []
+        labels: list[str] = list(state_forgery_labels)
         # Adopt orphans into state first (baseline durable before
         # any spend); anchoring joins the seq-ordered queue.
         for adopt_seq in orphan_seqs:
@@ -1466,7 +1520,17 @@ class CadenceRunner:
                     continue
                 if derived.failures.get(seq, 0) \
                         >= self.policy.max_anchor_attempts:
-                    exhausted.append(seq)
+                    # A5: exhausted includes submitted-unconfirmed;
+                    # a no-spend fetch can still confirm it.
+                    if has_fetch and self._verify_claimed(
+                            seq, files[seq]) is True:
+                        state_claimed.append(seq)
+                        labels.append(
+                            f"seq {seq} confirmed by provider "
+                            "fetch after exhausting attempts; "
+                            "no further spend")
+                    else:
+                        exhausted.append(seq)
                     continue
                 last_fail = derived.last_failure_at.get(seq)
                 backoff_s = self.policy.anchor_retry_backoff_seconds
@@ -1510,7 +1574,57 @@ class CadenceRunner:
         results: list[dict] = []
         published_now: list[int] = []
         for seq in queue[:budget]:
+            # A1 fencing: ownership revalidated immediately
+            # before every publish; a holder that lost the lock
+            # (paused, replaced) aborts instead of double-
+            # publishing over its successor.
+            if not lock.still_owned():
+                raise ValueError(
+                    "cadence lock lost before anchor publish; "
+                    "aborting tick instead of racing the new "
+                    "holder")
             attempt = derived.attempts.get(seq, 0) + 1
+            # A4: a seq attempted before whose result recording
+            # may have been lost is fetch-verified first; a
+            # confirmed anchor is recorded without republishing
+            # (republish is idempotent by checkpoint hash for
+            # providers with no fetch surface, per contract).
+            if callable(getattr(self.anchor_provider,
+                                "fetch_record", None)) or \
+                    callable(getattr(self.anchor_provider,
+                                     "fetch", None)):
+                if self._verify_claimed(seq, files[seq]) is True:
+                    result = {
+                        "seq": seq,
+                        "checkpoint_hash": files[seq]["hash"],
+                        "attempt": attempt,
+                        "evidence_verified":
+                            self._recognised_provider(),
+                        "status": "anchored" if
+                        self._recognised_provider() else "published",
+                        "detail": "confirmed by provider fetch "
+                                  "before republish; prior "
+                                  "publish result was not "
+                                  "recorded, no second publish"}
+                    results.append(result)
+                    published_now.append(seq)
+                    self._append_run(
+                        moment, outcome="anchor_retry",
+                        reason="anchor_retry",
+                        seq=derived.last_checkpoint_seq,
+                        cp_hash=derived.last_checkpoint_hash,
+                        stores=commits, growth=growth,
+                        elapsed=elapsed,
+                        anchor_status=result["status"],
+                        anchor_results=[result],
+                        reconciled_seq=None,
+                        checkpoint_created_at=_iso(
+                            derived.last_checkpoint_at)
+                        if derived.last_checkpoint_at else None,
+                        detail=f"anchor seq {seq} fetch-confirmed "
+                               "without republish")
+                    derived.attempts[seq] = attempt
+                    continue
             result = self._publish(files[seq], attempt)
             results.append(result)
             published_now.append(seq)
@@ -1535,7 +1649,8 @@ class CadenceRunner:
                        f"{result['status']}")
             derived.attempts[seq] = attempt
             if result["status"] in ("failed",
-                                    "published_unverified"):
+                                    "published_unverified",
+                                    "submitted-unconfirmed"):
                 derived.failures[seq] = \
                     derived.failures.get(seq, 0) + 1
                 derived.last_failure_at[seq] = moment
@@ -1611,12 +1726,41 @@ class CadenceRunner:
                 "aborting tick instead of racing the new holder")
         seq = last_seq + 1
         prev = files.get(last_seq) if last_seq else None
+        # A6: retire/rotation passthrough config is idempotent
+        # across ticks. Already-applied entries (store already
+        # retired vs prev, signer already rotated) are dropped
+        # for this mint and labelled, so persistent cron config
+        # mints every due tick instead of wedging on tick two.
+        effective_retire = []
+        for name in self.retire_stores:
+            if prev is not None and name not in prev["stores"]:
+                labels.append(
+                    f"retire_stores {name!r} already retired; "
+                    "passthrough idempotent, skipped")
+            elif prev is None:
+                labels.append(
+                    f"retire_stores {name!r} has no prev "
+                    "checkpoint yet; passthrough deferred")
+            else:
+                effective_retire.append(name)
+        effective_rotation = self.rotation_prev_keypair
+        if effective_rotation is not None:
+            prev_signer = prev["signer"] if prev else None
+            configured = self._signer["signer_keypair"]
+            if prev_signer is None or configured is None or \
+                    prev_signer["fingerprint"] \
+                    == configured.fingerprint:
+                labels.append(
+                    "rotation_prev_keypair already applied (no "
+                    "signer change vs prev); passthrough "
+                    "idempotent, skipped")
+                effective_rotation = None
         try:
             checkpoint, _stores = checkpoint_workspace(
                 self.root, seq=seq, prev_checkpoint=prev,
                 expected_stores=self.expected_stores,
-                retire_stores=self.retire_stores,
-                rotation_prev_keypair=self.rotation_prev_keypair,
+                retire_stores=tuple(effective_retire),
+                rotation_prev_keypair=effective_rotation,
                 created_at=_iso(moment), **self._signer)
         except ValueError as exc:
             raise ValueError(
@@ -1629,9 +1773,37 @@ class CadenceRunner:
         self._write_checkpoint_file(checkpoint)
         heartbeat = time_due and not changed and not growth_due \
             and bool(baseline)
+        base_outcome = "heartbeat" if heartbeat else "checkpointed"
+        reason = "growth+time" if growth_due and time_due \
+            else "growth" if growth_due else "time"
+        committed = {
+            name: {"length": c["length"],
+                   "head_hash": c["head_hash"],
+                   "absent": c["absent"]}
+            for name, c in checkpoint["stores"].items()}
+        # A4: creation is durable in state BEFORE any publish,
+        # so an append failure after publish cannot lose the
+        # mint into orphan-republish; the seq is pending in
+        # state and fetch-verified before any republish.
+        self._append_run(
+            moment, outcome=base_outcome, reason=reason, seq=seq,
+            cp_hash=checkpoint["hash"], stores=committed,
+            growth=growth, elapsed=elapsed,
+            anchor_status="disabled" if not self.policy.anchor
+            else "not_applicable",
+            anchor_results=[], reconciled_seq=None,
+            checkpoint_created_at=checkpoint["created_at"],
+            detail="; ".join(labels + (
+                ["anchor pending"] if self.policy.anchor
+                else [])))
         mint_result = None
         if self.policy.anchor:
             if len(published_now) < budget:
+                if not lock.still_owned():
+                    raise ValueError(
+                        "cadence lock lost before mint anchor "
+                        "publish; checkpoint seq "
+                        f"{seq} is durable and pending")
                 mint_result = self._publish(
                     checkpoint, derived.attempts.get(seq, 0) + 1)
                 results.append(mint_result)
@@ -1640,6 +1812,25 @@ class CadenceRunner:
                         "failed", "published_unverified",
                         "submitted-unconfirmed"):
                     anchor_failed = True
+                    if mint_result["status"] == \
+                            "submitted-unconfirmed":
+                        derived.failures[seq] = \
+                            derived.failures.get(seq, 0) + 1
+                self._append_run(
+                    moment,
+                    outcome="anchor_retry" if mint_result[
+                        "status"] in ("anchored", "published")
+                    else "anchor_retry_failed",
+                    reason="anchor_retry", seq=seq,
+                    cp_hash=checkpoint["hash"], stores=committed,
+                    growth=growth, elapsed=elapsed,
+                    anchor_status=mint_result["status"],
+                    anchor_results=[mint_result],
+                    reconciled_seq=None,
+                    checkpoint_created_at=checkpoint["created_at"],
+                    detail=f"anchor attempt "
+                           f"{mint_result['attempt']} for seq "
+                           f"{seq}: {mint_result['status']}")
             else:
                 queued = queued + [seq]
                 labels.append(
@@ -1648,24 +1839,8 @@ class CadenceRunner:
         status = mint_result["status"] if mint_result \
             else ("disabled" if not self.policy.anchor
                   else "not_applicable")
-        base_outcome = "heartbeat" if heartbeat else "checkpointed"
         outcome = base_outcome + "_anchor_failed" \
             if anchor_failed else base_outcome
-        reason = "growth+time" if growth_due and time_due \
-            else "growth" if growth_due else "time"
-        committed = {
-            name: {"length": c["length"],
-                   "head_hash": c["head_hash"],
-                   "absent": c["absent"]}
-            for name, c in checkpoint["stores"].items()}
-        self._append_run(
-            moment, outcome=outcome, reason=reason, seq=seq,
-            cp_hash=checkpoint["hash"], stores=committed,
-            growth=growth, elapsed=elapsed, anchor_status=status,
-            anchor_results=[mint_result] if mint_result else [],
-            reconciled_seq=None,
-            checkpoint_created_at=checkpoint["created_at"],
-            detail="; ".join(labels))
         signed = checkpoint["signer"] is not None
         detail = ("heartbeat checkpoint (time due, no store "
                   "change)" if heartbeat else "checkpoint minted")
@@ -1700,6 +1875,15 @@ class CadenceRunner:
                     stores, growth, elapsed, anchor_status,
                     anchor_results, reconciled_seq,
                     checkpoint_created_at=None, detail="") -> None:
+        # A1 fencing: never append state after losing the lock;
+        # the successor's events must not be clobbered (the
+        # EventLog rebase is the second line of defence).
+        if self._active_lock is not None and not \
+                self._active_lock.still_owned():
+            raise ValueError(
+                "cadence lock lost before state append; "
+                "aborting tick instead of clobbering the new "
+                "holder's state")
         self._log.append({
             "type": "run", "at": _iso(moment), "outcome": outcome,
             "reason": reason, "checkpoint_seq": seq,

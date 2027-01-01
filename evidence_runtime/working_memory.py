@@ -48,16 +48,20 @@ alone, exactly like every other store here.
 from __future__ import annotations
 
 import copy
+import json
 import math
 import os
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from ._eventlog import EventLog, check_chain_record
-from .memory import SemanticMemory
-from .schema import GENESIS, EvidenceRef, canonical, now_iso
+from ._eventlog import EventLog, check_chain_record, record_hash
+from .gate import strict_json
+from .memory import SemanticMemory, _record_hash
+from .schema import (GENESIS, EvidenceRef, Receipt, canonical,
+                     now_iso, sha256_hex)
 from .self_improve import _atomic_write
 
 ITEM_KINDS = ("goal", "hypothesis", "observation", "open_question",
@@ -192,6 +196,9 @@ def _snapshot_store_file(path: Path | None) -> dict:
             "mode": None}
     if path is None:
         return snap
+    if path.parent.is_symlink():
+        raise ValueError(
+            f"refusing store under symlinked dir: {path.parent}")
     if path.is_symlink():
         raise ValueError(f"refusing symlinked store: {path}")
     if path.exists():
@@ -214,6 +221,16 @@ def _restore_store_file(snap: dict, *,
     path = snap["path"]
     if path is None:
         return
+    # B10: a parent swapped for a symlink during promote must
+    # never be written/unlinked through -- not even the
+    # not-existed unlink or the bytes-equal early return,
+    # which would otherwise act inside the planted target
+    # dir. Refuse loudly so rollback failure is reported
+    # instead of claiming atomicity.
+    if path.parent.is_symlink():
+        raise ValueError(
+            f"refusing rollback through symlinked dir: "
+            f"{path.parent}")
     if not snap["existed"]:
         if path.is_symlink():
             if unlink_symlink:
@@ -242,6 +259,158 @@ def _restore_store_file(snap: dict, *,
             f"{path.parent}")
     _atomic_write(path, snap["bytes"])
     os.chmod(path, snap["mode"])
+
+
+def _parse_store_records(path: Path | None) -> list[dict] | None:
+    """JSONL records on disk, None when absent. Malformed
+    content raises so rollback never clobbers unreadable
+    concurrent state."""
+    if path is None or path.is_symlink() or not path.exists():
+        return None
+    records = []
+    for line in path.read_bytes().splitlines():
+        if not line.strip():
+            continue
+        records.append(strict_json(line))
+    return records
+
+
+def _concurrent_extras(base: list[dict], memory_records: list[dict],
+                       disk_records: list[dict] | None) -> list[dict]:
+    """Records landed after the pre-promote snapshot, from
+    this instance and/or the store file (another instance),
+    deduped by hash. Both histories must extend the snapshot
+    prefix; a diverged history raises instead of being
+    overwritten (audit 741b33f B6)."""
+    if memory_records[:len(base)] != base:
+        raise ValueError(
+            "store records no longer extend the pre-promote "
+            "snapshot; refusing rollback over diverged state")
+    extras: list[dict] = []
+    seen: set[str] = set()
+    for record in memory_records[len(base):]:
+        if record["hash"] not in seen:
+            seen.add(record["hash"])
+            extras.append(copy.deepcopy(record))
+    if disk_records is not None:
+        if disk_records[:len(base)] != base:
+            raise ValueError(
+                "store file no longer extends the pre-promote "
+                "snapshot; refusing to clobber a concurrent "
+                "writer's records")
+        disk_extras = [copy.deepcopy(r)
+                       for r in disk_records[len(base):]
+                       if r["hash"] not in seen]
+        # Interleave by seq (stable): each writer's own
+        # records keep their relative order, which is the
+        # order their dependencies were derived in.
+        extras = sorted(extras + disk_extras,
+                        key=lambda r: r["seq"])
+    return extras
+
+
+def _rechain_semantic(base: list[dict],
+                      extras: list[dict]) -> list[dict]:
+    """Base + extras with seq/id/chain fields re-derived.
+    Excising the promote record shifts later records down;
+    fact_id/supersedes references to surviving records are
+    remapped to their new ids. A reference to the excised
+    record is left dangling on purpose: replay then refuses
+    and rollback reports the conflict instead of deleting a
+    dependent concurrent fact."""
+    records = copy.deepcopy(base)
+    remap: dict[str, str] = {}
+    prev = records[-1]["hash"] if records else GENESIS
+    receipt_prev = records[-1]["receipt"]["hash"] \
+        if records else GENESIS
+    for record in extras:
+        seq = len(records) + 1
+        new_id = f"mem-{seq:06d}"
+        remap[record["id"]] = new_id
+        record["seq"] = seq
+        record["id"] = new_id
+        record["prev_hash"] = prev
+        if record["fact_id"] in remap:
+            record["fact_id"] = remap[record["fact_id"]]
+        if record["supersedes"] in remap:
+            record["supersedes"] = remap[record["supersedes"]]
+        claim = record["claim"]
+        claim["id"] = new_id
+        claim["action"]["id"] = f"act-{seq:06d}"
+        meta = claim["action"]["metadata"]
+        if meta.get("supersedes") in remap:
+            meta["supersedes"] = remap[meta["supersedes"]]
+        verdict = record["verdict"]
+        verdict["claim_id"] = new_id
+        verdict["claim_hash"] = sha256_hex(canonical(
+            {k: v for k, v in claim.items()
+             if k != "created_at"}))
+        receipt = record["receipt"]
+        receipt["seq"] = seq
+        receipt["claim_id"] = new_id
+        receipt["prev_hash"] = receipt_prev
+        receipt["verdict_hash"] = sha256_hex(canonical(
+            {k: v for k, v in verdict.items()
+             if k != "decided_at"}))
+        receipt["hash"] = sha256_hex(canonical({
+            k: receipt[k] for k in
+            ("seq", "claim_id", "outcome", "verdict_hash",
+             "prev_hash", "recorded_at")}))
+        record["hash"] = _record_hash(record)
+        prev = record["hash"]
+        receipt_prev = receipt["hash"]
+        records.append(record)
+    return records
+
+
+def _rechain_working(base: list[dict],
+                     extras: list[dict]) -> list[dict]:
+    """Base + extras re-sequenced/re-hashed. Item ids derive
+    from add order, not seq, so they survive excision
+    unchanged."""
+    records = copy.deepcopy(base)
+    prev = records[-1]["hash"] if records else GENESIS
+    for record in extras:
+        record["seq"] = len(records) + 1
+        record["prev_hash"] = prev
+        record["hash"] = record_hash(record)
+        prev = record["hash"]
+        records.append(record)
+    return records
+
+
+def _write_records_file(snap: dict, records: list[dict], *,
+                        unlink_symlink: bool) -> None:
+    """Persist merged rollback records, honouring the same
+    symlink rules as _restore_store_file (B10 parent guard
+    included)."""
+    path = snap["path"]
+    if path is None:
+        return
+    if path.parent.is_symlink():
+        raise ValueError(
+            f"refusing rollback through symlinked dir: "
+            f"{path.parent}")
+    if path.is_symlink():
+        if not unlink_symlink:
+            raise ValueError(
+                f"refusing rollback over symlinked store: {path}")
+        path.unlink()
+    if not records and not snap["existed"]:
+        if path.exists():
+            path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        raise ValueError(
+            f"refusing rollback through symlinked dir: "
+            f"{path.parent}")
+    data = "".join(
+        json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n"
+        for r in records).encode("utf-8")
+    _atomic_write(path, data)
+    if snap["mode"] is not None:
+        os.chmod(path, snap["mode"])
 
 
 def _validate_item(item) -> None:
@@ -320,6 +489,37 @@ class WorkingMemory:
         self.capacity = capacity
         self._log = EventLog(path, label="working memory",
                              replay=self._replay)
+        # Serialises mutations on this instance (B6); promote
+        # holds it (and the semantic lock) across the whole
+        # assert+close+rollback section. RLock for same-thread
+        # seam re-entry, whose records rollback preserves.
+        self._lock = threading.RLock()
+
+    def _refresh_from_disk(self) -> None:
+        """Incorporate working records another instance landed
+        on the same log file before mutating (B6): appends
+        rewrite the whole file from in-memory records, so a
+        stale snapshot would erase concurrent items. Disk
+        extending memory reloads; diverged histories refuse."""
+        path = self._log.path
+        if path is None:
+            return
+        self._log._guard_path()
+        disk = _parse_store_records(path)
+        if disk is None or disk == self._log.records:
+            return
+        if len(disk) > len(self._log.records) and \
+                disk[:len(self._log.records)] == self._log.records:
+            self._replay(disk)
+            self._log.records = disk
+            return
+        if len(self._log.records) > len(disk) and \
+                self._log.records[:len(disk)] == disk:
+            return
+        raise ValueError(
+            "working log on disk has diverged from this "
+            "instance's records; refusing to overwrite a "
+            "concurrent writer's items -- reload and retry")
 
     # -- replay --------------------------------------------------------
     def _replay(self, records: list[dict]) -> dict[str, dict]:
@@ -504,6 +704,18 @@ class WorkingMemory:
         """Add an item. ``claim=(subject, predicate, value)``
         declares, immutably, the fact triple ``promote()`` is bound
         to; without it the item can never promote."""
+        with self._lock:
+            self._refresh_from_disk()
+            return self._add_locked(
+                kind, content, source=source, priority=priority,
+                links=links, created_at=created_at,
+                expires_at=expires_at, claim=claim, **kwargs)
+
+    def _add_locked(self, kind, content, *, source,
+                    priority: int = 50, links=None,
+                    created_at: str | None = None,
+                    expires_at: str | None = None, claim=None,
+                    **kwargs) -> WorkingItem:
         if kwargs:
             raise ValueError(
                 f"unexpected arguments {sorted(kwargs)}: working "
@@ -563,6 +775,19 @@ class WorkingMemory:
                content=None, priority=None, links=None,
                expires_at=None, clear_expiry: bool = False,
                **kwargs) -> WorkingItem:
+        with self._lock:
+            self._refresh_from_disk()
+            return self._update_locked(
+                item_id, actor=actor, at=at, content=content,
+                priority=priority, links=links,
+                expires_at=expires_at,
+                clear_expiry=clear_expiry, **kwargs)
+
+    def _update_locked(self, item_id, *, actor,
+                       at: str | None = None, content=None,
+                       priority=None, links=None, expires_at=None,
+                       clear_expiry: bool = False,
+                       **kwargs) -> WorkingItem:
         if kwargs:
             raise ValueError(
                 f"unexpected arguments {sorted(kwargs)}: claim, "
@@ -608,6 +833,15 @@ class WorkingMemory:
 
     def _close(self, event: str, item_id, *, actor, reason,
                at: str | None, _promoted: bool = False) -> WorkingItem:
+        with self._lock:
+            self._refresh_from_disk()
+            return self._close_locked(
+                event, item_id, actor=actor, reason=reason,
+                at=at, _promoted=_promoted)
+
+    def _close_locked(self, event: str, item_id, *, actor, reason,
+                      at: str | None,
+                      _promoted: bool = False) -> WorkingItem:
         actor = _check_text("actor", actor)
         reason = _check_text("reason", reason)
         if reason.startswith("promoted:") and not _promoted:
@@ -640,6 +874,12 @@ class WorkingMemory:
 
     def sweep(self, *, actor, at: str | None = None) -> list[WorkingItem]:
         """Record expiry for every due active item; returns them."""
+        with self._lock:
+            self._refresh_from_disk()
+            return self._sweep_locked(actor=actor, at=at)
+
+    def _sweep_locked(self, *, actor,
+                      at: str | None = None) -> list[WorkingItem]:
         actor = _check_text("actor", actor)
         at = at or now_iso()
         if not _is_iso_ts(at):
@@ -662,6 +902,27 @@ class WorkingMemory:
                 value=None, *, source=None, claim=None,
                 evidence=None, evidence_data=None,
                 at: str | None = None, **kwargs):
+        # Hold both store locks across validation, assert,
+        # close, and any rollback (B6): a concurrent writer on
+        # either object lands wholly before or after, never
+        # inside the rollback window where a snapshot restore
+        # could erase it.
+        if type(memory) is SemanticMemory:
+            with self._lock, memory._lock:
+                return self._promote_locked(
+                    item_id, memory, subject, predicate, value,
+                    source=source, claim=claim, evidence=evidence,
+                    evidence_data=evidence_data, at=at, **kwargs)
+        return self._promote_locked(
+            item_id, memory, subject, predicate, value,
+            source=source, claim=claim, evidence=evidence,
+            evidence_data=evidence_data, at=at, **kwargs)
+
+    def _promote_locked(self, item_id, memory, subject=None,
+                        predicate=None, value=None, *,
+                        source=None, claim=None, evidence=None,
+                        evidence_data=None,
+                        at: str | None = None, **kwargs):
         """Promote a working item to semantic memory THROUGH THE GATE.
 
         Bound to the item (S2-1): the promoted triple is the claim
@@ -683,8 +944,16 @@ class WorkingMemory:
         the assert and ANY failure after it rolls semantic
         memory back -- in-memory records, ledger receipts,
         and the store file byte-for-byte -- and restores the
-        working log if its records changed. A raised promote
-        therefore leaves semantic memory unchanged and a
+        working log if its records changed. Rollback excises
+        only this promote's own records (audit 741b33f B6):
+        both store locks are held across the section, writers
+        on other instances are incorporated by refresh, and
+        any concurrent record that still landed is preserved
+        and re-chained rather than deleted by snapshot
+        restore; a concurrent record depending on the
+        promoted fact makes rollback refuse loudly instead.
+        A raised promote therefore leaves semantic memory
+        unchanged (concurrent writers' facts aside) and a
         retry is the first promotion, never corroboration of
         a leaked fact. If rollback itself fails, that is
         raised loudly instead of claiming atomicity. A second
@@ -721,6 +990,9 @@ class WorkingMemory:
                     and isinstance(v, (bytes, bytearray))
                     for k, v in evidence_data.items())):
             raise ValueError("evidence_data must map str -> bytes")
+        # Incorporate concurrent working records landed on
+        # disk before validating/snapshotting (B6).
+        self._refresh_from_disk()
         self._check_monotonic(at)
         items = self._items()
         state = items.get(item_id) if isinstance(item_id, str) else None
@@ -790,6 +1062,7 @@ class WorkingMemory:
             "records": self.audit_trail(),
             "file": _snapshot_store_file(self._log.path),
         }
+        result = None
         try:
             result = memory.assert_fact(
                 declared["subject"], declared["predicate"],
@@ -805,24 +1078,13 @@ class WorkingMemory:
                             at=at, _promoted=True)
         except BaseException as exc:
             try:
-                memory._records = copy.deepcopy(
-                    semantic_snap["records"])
-                memory.ledger.receipts = list(
-                    semantic_snap["receipts"])
-                _restore_store_file(semantic_snap["file"],
-                                    unlink_symlink=True)
-                # Working log: its append already rolls back
-                # in-memory records on save failure; restore
-                # only if records actually changed (a failure
-                # after a landed append). A symlink-swapped
-                # working path is left in place as tamper
-                # evidence for the operator, never silently
-                # un-swapped.
-                if self._log.records != working_snap["records"]:
-                    self._log.records = copy.deepcopy(
-                        working_snap["records"])
-                    _restore_store_file(working_snap["file"],
-                                        unlink_symlink=False)
+                self._rollback_promote(
+                    memory, semantic_snap, working_snap,
+                    item_id=item_id, declared=declared,
+                    source=item["source"], at=at,
+                    own_entry_id=(result.entry_id
+                                  if result is not None
+                                  else None))
             except BaseException as rollback_exc:
                 raise ValueError(
                     f"promote failed ({exc!r}) and semantic "
@@ -832,6 +1094,104 @@ class WorkingMemory:
                     "retrying") from exc
             raise
         return result
+
+    def _rollback_promote(self, memory, semantic_snap,
+                          working_snap, *, item_id, declared,
+                          source, at, own_entry_id) -> None:
+        """Undo a failed promote WITHOUT clobbering concurrent
+        writers (audit 741b33f B6).
+
+        Snapshot restore is only safe when nothing else
+        landed: it rewrites memory and disk to the pre-promote
+        state, deleting any legit fact/item a concurrent
+        writer added during the promote. So rollback excises
+        only this promote's own records and preserves every
+        other record landed since the snapshot -- in memory
+        or on disk via another instance -- re-chaining the
+        survivors and replay-validating before anything is
+        installed. With no concurrent records this reduces to
+        the exact byte-for-byte snapshot restore. If a
+        concurrent record depends on the promoted fact (it
+        corroborates/supersedes it) or histories diverged,
+        excision cannot replay: nothing is overwritten and
+        the conflict raises loudly for the operator."""
+        # -- semantic store
+        base = semantic_snap["records"]
+        disk_records = _parse_store_records(memory.path) \
+            if memory.path is not None \
+            and not memory.path.is_symlink() else None
+        extras = _concurrent_extras(base, memory._records,
+                                    disk_records)
+        own = None
+        for record in extras:
+            if own_entry_id is not None:
+                if record["id"] == own_entry_id:
+                    own = record
+                    break
+            elif (record["subject"], record["predicate"],
+                  canonical(record["value"]), record["source"],
+                  record["asserted_at"]) == (
+                    declared["subject"], declared["predicate"],
+                    canonical(declared["value"]), source, at):
+                own = record
+                break
+        survivors = [r for r in extras if r is not own]
+        if not survivors:
+            memory._records = copy.deepcopy(base)
+            memory.ledger.receipts = list(
+                semantic_snap["receipts"])
+            _restore_store_file(semantic_snap["file"],
+                                unlink_symlink=True)
+        else:
+            merged = _rechain_semantic(base, survivors)
+            # Replay before installing: a dependent concurrent
+            # record refuses here, preserving current state.
+            SemanticMemory._replay(merged)
+            _write_records_file(semantic_snap["file"], merged,
+                                unlink_symlink=True)
+            memory._records = merged
+            memory.ledger.receipts = [
+                Receipt(seq=r["receipt"]["seq"],
+                        claim_id=r["receipt"]["claim_id"],
+                        outcome=r["receipt"]["outcome"],
+                        verdict_hash=r["receipt"]["verdict_hash"],
+                        prev_hash=r["receipt"]["prev_hash"],
+                        recorded_at=r["receipt"]["recorded_at"],
+                        hash=r["receipt"]["hash"])
+                for r in merged]
+        # -- working log
+        wbase = working_snap["records"]
+        wdisk = _parse_store_records(self._log.path) \
+            if self._log.path is not None \
+            and not self._log.path.is_symlink() else None
+        wextras = _concurrent_extras(wbase, self._log.records,
+                                     wdisk)
+        wown = None
+        for record in wextras:
+            if record["event"] == "resolve" \
+                    and record["item_id"] == item_id \
+                    and isinstance(record["reason"], str) \
+                    and record["reason"].startswith("promoted:"):
+                wown = record
+                break
+        wsurvivors = [r for r in wextras if r is not wown]
+        if not wsurvivors:
+            # Restore only if records actually changed (a
+            # failure after a landed append). A symlink-swapped
+            # working path is left in place as tamper evidence
+            # for the operator, never silently un-swapped --
+            # but a symlinked PARENT refuses loudly (B10).
+            if self._log.records != wbase or (
+                    wdisk is not None and wdisk != wbase):
+                self._log.records = copy.deepcopy(wbase)
+                _restore_store_file(working_snap["file"],
+                                    unlink_symlink=False)
+        else:
+            wmerged = _rechain_working(wbase, wsurvivors)
+            self._replay(wmerged)
+            _write_records_file(working_snap["file"], wmerged,
+                                unlink_symlink=False)
+            self._log.records = wmerged
 
     # -- query -----------------------------------------------------------
     def snapshot(self, *, now: str | None = None,

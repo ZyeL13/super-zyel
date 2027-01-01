@@ -224,7 +224,8 @@ class SolanaAnchorSearchIncomplete(SolanaAnchorError):
     "no anchor exists" (audit A3)."""
 
 
-PENDING_FORMAT = "super-zyel/anchor-pending v2"
+PENDING_FORMAT = "super-zyel/anchor-pending v3"
+PENDING_FORMAT_V2 = "super-zyel/anchor-pending v2"
 PENDING_FORMAT_V1 = "super-zyel/anchor-pending v1"
 # Pending-entry sanity bounds (audit a3d4844 LOW): a blockhash
 # stays valid ~150 blocks, so a last_valid_block_height far
@@ -269,6 +270,29 @@ def _publish_lock(pubkey_b58: str) -> threading.RLock:
     with _PUBLISH_LOCKS_GUARD:
         return _PUBLISH_LOCKS.setdefault(
             pubkey_b58, threading.RLock())
+
+
+# In-process pending-merge serialisation per state path
+# (audit 741b33f B9): concurrent writers in one process queue
+# on the merge instead of racing union reads against each
+# other's rename/link/unlink seams and erroring out with
+# their entries lost. RLock so seam re-entry on one thread
+# (a paused merge whose stealer merges inside it) still
+# exercises the cross-process CAS protocol below.
+_PENDING_LOCKS: dict[str, threading.RLock] = {}
+_PENDING_LOCKS_GUARD = threading.Lock()
+
+
+def _pending_lock(path: Path) -> threading.RLock:
+    key = os.path.abspath(str(path))
+    with _PENDING_LOCKS_GUARD:
+        return _PENDING_LOCKS.setdefault(key, threading.RLock())
+
+
+class _PendingStateChanged(Exception):
+    """Internal: live/claim file vanished mid union-read
+    because a concurrent merge renamed/unlinked it. The
+    read retries; it is never surfaced as corrupt state."""
 
 
 # ------------------------------------------------------------- base58
@@ -1069,7 +1093,7 @@ class SolanaAnchorProvider:
         return into
 
     def _read_pending_state(self):
-        """(path_raw_or_None, {seq: entry}, [claim_paths]).
+        """(raw_or_None, {seq: entry}, [claim_paths], removed).
 
         Entries are the UNION of the live pending file and
         any merge-claim files beside it (audit 8900ae7 N5):
@@ -1080,18 +1104,39 @@ class SolanaAnchorProvider:
         are never treated as "nothing pending" (no double
         fee) and the next merge incorporates and cleans
         them. A symlinked/corrupt/conflicting claim refuses
-        fail-closed, exactly like a corrupt live file."""
+        fail-closed, exactly like a corrupt live file.
+        Claim entries matching a removed tombstone are
+        suppressed, never resurrected (B8); live entries are
+        authoritative over tombstones. Files vanishing
+        mid-read under a concurrent merge retry the whole
+        read instead of erroring (B9)."""
+        for attempt in range(100):
+            try:
+                return self._read_pending_state_once()
+            except _PendingStateChanged:
+                if attempt == 99:
+                    raise SolanaAnchorError(
+                        "pending anchor state kept changing "
+                        "under concurrent merges; refusing to "
+                        "publish over it") from None
+                time.sleep(0.001 * min(attempt + 1, 10))
+        raise AssertionError("unreachable")
+
+    def _read_pending_state_once(self):
         path = self._pending_guard_path()
         raw = None
         entries: dict[int, dict] = {}
+        removed: list[dict] = []
         if path.exists():
             try:
                 raw = path.read_bytes()
+            except FileNotFoundError:
+                raise _PendingStateChanged from None
             except OSError as exc:
                 raise SolanaAnchorError(
                     f"pending anchor state unreadable: {exc}") \
                     from None
-            entries = self._parse_pending_raw(raw)
+            entries, removed = self._parse_pending_raw(raw)
         claims = []
         prefix = self._pending_claim_prefix(path)
         try:
@@ -1100,26 +1145,52 @@ class SolanaAnchorProvider:
             raise SolanaAnchorError(
                 f"pending anchor state dir unreadable: {exc}") \
                 from None
+        claim_entries = []
         for child in children:
             if not child.name.startswith(prefix):
                 continue
-            if child.is_symlink() or not child.is_file():
+            if child.is_symlink():
+                raise SolanaAnchorError(
+                    "refusing pending merge-claim that is not "
+                    f"a regular file: {child.name}")
+            if not child.is_file():
+                if not child.exists():
+                    # Incorporated and unlinked by a
+                    # concurrent merge after iterdir (B9).
+                    raise _PendingStateChanged from None
                 raise SolanaAnchorError(
                     "refusing pending merge-claim that is not "
                     f"a regular file: {child.name}")
             try:
                 claim_raw = child.read_bytes()
+            except FileNotFoundError:
+                raise _PendingStateChanged from None
             except OSError as exc:
                 raise SolanaAnchorError(
                     "pending merge-claim unreadable: "
                     f"{exc}") from None
-            self._union_pending_entries(
-                entries, self._parse_pending_raw(claim_raw))
+            parsed_entries, parsed_removed = \
+                self._parse_pending_raw(claim_raw)
+            claim_entries.append(parsed_entries)
+            for tombstone in parsed_removed:
+                if tombstone not in removed:
+                    removed.append(tombstone)
             claims.append(child)
+        for parsed in claim_entries:
+            for seq, entry in parsed.items():
+                if any(self._tombstone_matches(t, entry)
+                       for t in removed):
+                    # Cleared entry surviving only in a stale
+                    # claim: tombstone suppresses it (B8).
+                    # A live copy of the same entry stays --
+                    # live state is authoritative.
+                    continue
+                self._union_pending_entries(
+                    entries, {seq: entry})
         if len(entries) > MAX_PENDING_ENTRIES:
             raise SolanaAnchorError(
                 "pending anchor state exceeds entry cap")
-        return raw, entries, claims
+        return raw, entries, claims, removed
 
     def _read_pending_entries(self):
         """(raw_bytes_or_None, {seq: entry}) from disk, shape-
@@ -1130,10 +1201,17 @@ class SolanaAnchorProvider:
         entries another holder persisted meanwhile (S3).
         Entries union live file + merge-claim leftovers
         (N5); see _read_pending_state."""
-        raw, entries, _claims = self._read_pending_state()
+        raw, entries, _claims, _removed = \
+            self._read_pending_state()
         return raw, entries
 
-    def _parse_pending_raw(self, raw: bytes) -> dict:
+    def _parse_pending_raw(self, raw: bytes):
+        """({seq: entry}, [removed tombstones]).
+
+        v3 adds ``removed``: tombstones for entries a merge
+        cleared, so a stale merge-claim still carrying the
+        cleared entry cannot resurrect it through the union
+        read (audit 741b33f B8). v1/v2 carry none."""
         if len(raw) > 1024 * 1024:
             raise SolanaAnchorError(
                 "pending anchor state exceeds size cap")
@@ -1144,10 +1222,15 @@ class SolanaAnchorProvider:
                 "pending anchor state is not strict JSON; "
                 "refusing to publish over unparseable pending "
                 "state") from None
-        if not isinstance(state, dict) or set(state) != {
-                "format", "anchoring_pubkey", "entries"} \
+        expected_keys = {"format", "anchoring_pubkey", "entries"}
+        if isinstance(state, dict) \
+                and state.get("format") == PENDING_FORMAT:
+            expected_keys.add("removed")
+        if not isinstance(state, dict) \
+                or set(state) != expected_keys \
                 or state.get("format") not in (
-                    PENDING_FORMAT, PENDING_FORMAT_V1) \
+                    PENDING_FORMAT, PENDING_FORMAT_V2,
+                    PENDING_FORMAT_V1) \
                 or state.get("anchoring_pubkey") \
                 != self.anchoring_pubkey_b58 \
                 or not isinstance(state.get("entries"), dict) \
@@ -1156,6 +1239,43 @@ class SolanaAnchorProvider:
                 "pending anchor state shape/pubkey mismatch; "
                 "refusing to publish over it")
         legacy = state["format"] == PENDING_FORMAT_V1
+        removed = []
+        if state["format"] == PENDING_FORMAT:
+            raw_removed = state["removed"]
+            if not isinstance(raw_removed, list) \
+                    or len(raw_removed) > MAX_PENDING_ENTRIES:
+                raise SolanaAnchorError(
+                    "pending anchor state removed list "
+                    "malformed; refusing to publish over it")
+            for tombstone in raw_removed:
+                ok = isinstance(tombstone, dict) and set(
+                    tombstone) == {"seq", "tx_signature",
+                                   "checkpoint_hash"} \
+                    and type(tombstone["seq"]) is int \
+                    and tombstone["seq"] >= 1
+                if ok and tombstone["tx_signature"] is not None:
+                    try:
+                        sig_raw = b58decode(
+                            tombstone["tx_signature"])
+                        ok = len(sig_raw) == 64 \
+                            and b58encode(sig_raw) \
+                            == tombstone["tx_signature"]
+                    except Exception:
+                        ok = False
+                if ok and tombstone["checkpoint_hash"] \
+                        is not None:
+                    ok = isinstance(
+                        tombstone["checkpoint_hash"], str) \
+                        and bool(_HASH_RE.match(
+                            tombstone["checkpoint_hash"]))
+                if ok and tombstone["tx_signature"] is None \
+                        and tombstone["checkpoint_hash"] is None:
+                    ok = False
+                if not ok:
+                    raise SolanaAnchorError(
+                        "pending anchor state tombstone "
+                        "malformed; refusing to publish over it")
+                removed.append(dict(tombstone))
         entries = {}
         for seq_text, entry in state["entries"].items():
             expected_keys = {
@@ -1217,7 +1337,14 @@ class SolanaAnchorProvider:
                     "cluster genesis; refusing to publish over "
                     "it")
             entries[entry["seq"]] = dict(entry)
-        return entries
+        return entries, removed
+
+    @staticmethod
+    def _tombstone_matches(tombstone: dict, entry: dict) -> bool:
+        return tombstone["seq"] == entry["seq"] and all(
+            tombstone[key] is None
+            or tombstone[key] == entry.get(key)
+            for key in ("tx_signature", "checkpoint_hash"))
 
     def _pending_entry_to_record(self, entry: dict) -> dict:
         return {
@@ -1296,6 +1423,19 @@ class SolanaAnchorProvider:
 
     def _persist_pending(self, *, upserts=None, removals=None,
                          require_lock: bool = False) -> bool:
+        if self._pending_state_path is not None:
+            with _pending_lock(self._pending_state_path):
+                return self._persist_pending_locked(
+                    upserts=upserts, removals=removals,
+                    require_lock=require_lock)
+        return self._persist_pending_locked(
+            upserts=upserts, removals=removals,
+            require_lock=require_lock)
+
+    def _persist_pending_locked(self, *, upserts=None,
+                                removals=None,
+                                require_lock: bool = False
+                                ) -> bool:
         """Merge-write pending state (audit ee34709 S3).
 
         Re-reads on-disk entries and merges: removals apply
@@ -1329,10 +1469,18 @@ class SolanaAnchorProvider:
         Only after a successful install are the claim files
         this merge incorporated unlinked (before that, a
         crash leaves them union-readable, so no entry is
-        lost; after it, keeping them would resurrect
-        removed entries). A pause at any seam -- staging
-        replace, rename-aside, link -- therefore re-merges
-        the other holder's entries instead of erasing them.
+        lost). Removals also install a tombstone (v3
+        ``removed``): a concurrent merge union-reading in
+        the install-to-unlink window, or a claim whose
+        unlink failed, cannot resurrect a cleared entry,
+        and success is not returned while claim cleanup is
+        outstanding (audit 741b33f B8). Same-process writers
+        serialise on a per-path lock; cross-process CAS
+        losers back off and re-merge rather than erroring
+        with entries lost (B9). A pause at any seam --
+        staging replace, rename-aside, link, unlink --
+        therefore re-merges the other holder's entries
+        instead of erasing or resurrecting them.
         """
         upserts = upserts or {}
         removals = removals or {}
@@ -1373,20 +1521,54 @@ class SolanaAnchorProvider:
             return False
         path = self._pending_guard_path()
         import tempfile
-        for _attempt in range(8):
-            raw, disk, claims = self._read_pending_state()
+        claims: list = []
+        for _attempt in range(64):
+            if _attempt:
+                # Back off under contention (B9): CAS losers
+                # re-merge instead of erroring with their
+                # entries lost; 64 attempts bounds a genuinely
+                # wedged state fail-closed.
+                time.sleep(min(0.001 * _attempt, 0.02))
+            raw, disk, claims, disk_removed = \
+                self._read_pending_state()
             # Normalize legacy entries (submitted_at filled)
-            # so a preserved entry stays valid in v2 shape.
+            # so a preserved entry stays valid in v3 shape.
             merged = {
                 seq: self._pending_record_to_entry(
                     seq, self._pending_entry_to_record(entry))
                 for seq, entry in disk.items()}
+            # Tombstones carry while claim files exist that
+            # might still resurrect a cleared entry; a merge
+            # reading no claims prunes them (any stale writer
+            # then CAS-fails and re-merges) (B8).
+            removed = list(disk_removed) if claims else []
             for seq, predicate in removals.items():
                 current = merged.get(seq)
                 if current is not None and \
                         self._pending_predicate_matches(
                             current, predicate):
                     del merged[seq]
+                    tombstone = {
+                        "seq": seq,
+                        "tx_signature":
+                            current["tx_signature"],
+                        "checkpoint_hash":
+                            current["checkpoint_hash"]}
+                    if tombstone not in removed:
+                        removed.append(tombstone)
+                elif predicate:
+                    # Entry already absent from the union, but
+                    # a stale claim may still surface it in a
+                    # concurrent merge: tombstone the identity
+                    # the caller named.
+                    tombstone = {
+                        "seq": seq,
+                        "tx_signature":
+                            predicate.get("tx_signature"),
+                        "checkpoint_hash":
+                            predicate.get("checkpoint_hash")}
+                    if tombstone not in removed:
+                        removed.append(tombstone)
             for seq, record in upserts.items():
                 entry = self._pending_record_to_entry(seq, record)
                 current = merged.get(seq)
@@ -1404,12 +1586,22 @@ class SolanaAnchorProvider:
                         "refusing to publish/send over it -- "
                         "reconcile the pending anchor first")
                 merged[seq] = entry
+            # A tombstone never coexists with a merged entry
+            # it matches: that entry is intentionally present
+            # (live-sourced or explicitly re-upserted), and a
+            # matching pair renamed into a claim would make
+            # the union read suppress a live entry (B8).
+            removed = [
+                t for t in removed
+                if not any(self._tombstone_matches(t, entry)
+                           for entry in merged.values())]
             state = {"format": PENDING_FORMAT,
                      "anchoring_pubkey":
                          self.anchoring_pubkey_b58,
                      "entries": {
                          str(seq): merged[seq]
-                         for seq in sorted(merged)}}
+                         for seq in sorted(merged)},
+                     "removed": removed}
             data = canonical(state).encode("utf-8")
             fd, tmp = tempfile.mkstemp(
                 dir=str(path.parent),
@@ -1514,18 +1706,28 @@ class SolanaAnchorProvider:
                 except FileExistsError:
                     continue
                 installed = True
-                os.chmod(path, 0o600)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    # Renamed aside by a concurrent merge
+                    # already; staging was 0600, so the
+                    # installed file is too (B9).
+                    pass
                 # Incorporated claims are unlinked only now:
-                # earlier would lose entries on crash, later
-                # would resurrect removed entries via the
-                # union read. Unlink failure is fail-closed
-                # (entries reappear for reconciliation).
+                # earlier would lose entries on crash. A
+                # leftover claim no longer resurrects cleared
+                # entries (tombstones suppress them, B8), but
+                # success is still not claimed while cleanup
+                # is outstanding: a failed unlink retries the
+                # merge, and only exhaustion raises.
                 for incorporated in claims + (
                         [claim] if claim is not None else []):
                     try:
                         os.unlink(incorporated)
-                    except OSError:
+                    except FileNotFoundError:
                         pass
+                    except OSError:
+                        installed = False
                 claim = None
             except SolanaAnchorError:
                 raise

@@ -22,8 +22,12 @@ with alice and overall scores released recovers bob's Brier exactly
 by differencing, and the same algebra works across by_source,
 by_kind, bins, and overall in combination. So release is
 floor-safe as a whole: if ANY non-empty cell of ANY released
-partition (by_source, by_kind, reliability bins) is below the
-floor, ALL score aggregates are withheld -- overall Brier/ECE,
+partition (by_source, by_kind, reliability bins) -- or of any
+INTERSECTION of those partitions (source x kind x bin, audit
+741b33f B1: every marginal can clear the floor while an
+alice x verdict intersection holds a single outcome whose Brier
+the marginals jointly recover exactly) -- is below the floor,
+ALL score aggregates are withheld -- overall Brier/ECE,
 every subgroup score (above-floor groups included, they are the
 differencing complement), per-bin mean/observed/gap, and suggested
 confidences -- counts only, status SUPPRESSED_DIFFERENCING_RISK,
@@ -80,8 +84,11 @@ same memory history) is the same record and cannot be told apart
 from the original memory by the hash alone -- divergent later
 history on an identical prefix is indistinguishable from the same
 memory having taken that path. Explicit timestamps remain caller
-attestations (no wall-clock anchor), bounded only by the
-as-of/future refusals above. Differencing safety is per report:
+attestations (no wall-clock anchor), bounded by the as-of/future
+refusals above and, at fact resolution (audit 741b33f B3), by
+the determining event: ``resolved_at`` before the supersede/
+corroboration that decided the outcome, or in the future for
+any kind, refuses. Differencing safety is per report:
 two released reports taken at different times can still be
 differenced against each other (resolved counts only grow, so a
 cell cannot fall below the floor between reports at the same
@@ -655,6 +662,14 @@ class CalibrationStore:
         created_at = created_at or now_iso()
         if not _is_iso_ts(created_at):
             raise ValueError("created_at must be an ISO timestamp")
+        if datetime.fromisoformat(created_at) \
+                > datetime.fromisoformat(now_iso()):
+            raise ValueError(
+                "created_at is in the future: a prediction "
+                "cannot be recorded as created at a time that "
+                "has not happened (and a future-dated record "
+                "would wedge the log's non-decreasing "
+                "timestamps)")
         state = self._state()
         if ref_id is not None and any(
                 s["prediction"]["ref_id"] is not None
@@ -829,6 +844,12 @@ class CalibrationStore:
         resolved_at = resolved_at or now_iso()
         if not _is_iso_ts(resolved_at):
             raise ValueError("resolved_at must be an ISO timestamp")
+        if datetime.fromisoformat(resolved_at) \
+                > datetime.fromisoformat(now_iso()):
+            raise ValueError(
+                "resolved_at is in the future: an outcome "
+                "cannot be recorded as resolved at a time that "
+                "has not happened")
         evidence = list(evidence) if evidence is not None else []
         if not all(isinstance(e, EvidenceRef) for e in evidence):
             raise ValueError("evidence must be EvidenceRef objects")
@@ -955,6 +976,35 @@ class CalibrationStore:
             raise ValueError(
                 f"fact is {fact.status}: outcome not known yet, "
                 "refusing to resolve")
+        # B3: the resolution timestamp is bound to the event
+        # that DETERMINES the outcome. The status being read
+        # (superseded by a later assertion, or trusted as of
+        # its latest corroboration) only exists from that
+        # event on; a resolved_at before it backdates
+        # knowledge of an outcome that had not happened yet,
+        # exactly the as-of violation N2 refuses at
+        # registration. A future resolved_at refuses in
+        # _resolve for every kind.
+        determining_at = datetime.fromisoformat(fact.asserted_at)
+        for record in memory.audit_trail():
+            if record.get("fact_id") == fact.id \
+                    or record.get("supersedes") == fact.id:
+                at = record.get("asserted_at")
+                if _is_iso_ts(at):
+                    determining_at = max(
+                        determining_at,
+                        datetime.fromisoformat(at))
+        effective_resolved = resolved_at or now_iso()
+        if not _is_iso_ts(effective_resolved):
+            raise ValueError("resolved_at must be an ISO timestamp")
+        if datetime.fromisoformat(effective_resolved) \
+                < determining_at:
+            raise ValueError(
+                "resolved_at predates the fact event that "
+                "determines this outcome "
+                f"({determining_at.isoformat()}): refusing to "
+                "backdate resolution before the superseding/"
+                "corroborating event that decided it")
         return self._resolve(
             prediction_id, outcome, source=source, evidence=evidence,
             evidence_data=evidence_data, resolved_at=resolved_at)
@@ -991,17 +1041,20 @@ class CalibrationStore:
         value is clamped to MIN_RESOLVED and the report carries
         the effective floor.
 
-        Floor-safe release (N1): withholding only a below-floor
-        cell still leaks it by differencing against the overall
-        and above-floor complements (21*overall - 20*alice =
-        bob), across by_source/by_kind/bins/overall in any
-        combination. So if any non-empty cell in any of those
-        partitions is below the floor, every score aggregate is
-        withheld (overall, all subgroups, bins, suggestions),
-        counts only, status SUPPRESSED_DIFFERENCING_RISK labelled
+        Floor-safe release (N1, B1): withholding only a
+        below-floor cell still leaks it by differencing against
+        the overall and above-floor complements (21*overall -
+        20*alice = bob), across by_source/by_kind/bins/overall
+        in any combination -- and marginals clearing the floor
+        is not enough, because a below-floor source x kind x
+        bin intersection cell is recoverable from the marginals
+        jointly. So if any non-empty finest-grain cell is below
+        the floor, every score aggregate is withheld (overall,
+        all subgroups, bins, suggestions), counts only, status
+        SUPPRESSED_DIFFERENCING_RISK labelled
         ``suppressed_differencing_risk``. Scores release only
-        when all non-empty cells in all partitions meet the
-        floor; empty bins do not trigger suppression."""
+        when every non-empty source x kind x bin cell meets the
+        floor; empty cells do not trigger suppression."""
         if type(min_resolved) is not int or min_resolved < 1:
             raise ValueError("min_resolved must be a positive int")
         floor = max(MIN_RESOLVED, min_resolved)
@@ -1028,14 +1081,39 @@ class CalibrationStore:
 
         source_groups = groups_for("source")
         kind_groups = groups_for("kind")
-        # N1 differencing check over EVERY released partition:
-        # a single non-empty below-floor cell anywhere makes the
-        # overall and every above-floor complement a differencing
-        # key for it, so no score aggregate may release.
-        suppressed = (
-            any(len(g) < floor for g in source_groups.values())
-            or any(len(g) < floor for g in kind_groups.values())
-            or any(0 < b["count"] < floor for b in bins))
+        # N1+B1 differencing check over EVERY released partition
+        # AND every intersection of them: marginals alone are
+        # not the release algebra. Released aggregates are sums
+        # over source x kind x bin cells, so a single non-empty
+        # below-floor cell at that finest grain -- even when
+        # every source/kind/bin marginal clears the floor --
+        # can be recovered exactly by combining marginals
+        # (alice + verdict - overall style inclusion-exclusion
+        # over a support pattern that makes the system full
+        # rank). Checking the finest cells subsumes the
+        # marginals: any below-floor marginal contains a
+        # below-floor finest cell. When every non-empty finest
+        # cell clears the floor, every aggregate combination
+        # that isolates a union of cells isolates at least a
+        # floor-sized union, so no below-floor cell is
+        # recoverable from the released aggregates.
+        finest: dict[tuple, int] = {}
+        for e in resolved:
+            p = e["prediction"]
+            confidence = p["confidence"]
+            # Same binning as _metrics (lo <= c < hi on float
+            # edges): int(c * BIN_COUNT) disagrees at boundary
+            # confidences like 0.3 (0.3 * 10 == 2.999...),
+            # which would misassign the finest cell.
+            bin_index = next(
+                i for i in range(BIN_COUNT)
+                if i / BIN_COUNT <= confidence
+                < (i + 1) / BIN_COUNT
+                or i == BIN_COUNT - 1)
+            key = (p["source"], p["kind"], bin_index)
+            finest[key] = finest.get(key, 0) + 1
+        suppressed = any(count < floor
+                         for count in finest.values())
         if suppressed:
             for b in bins:
                 b["mean_predicted"] = None

@@ -307,7 +307,8 @@ def test_concurrent_ticks_one_winner(tmp_path):
     # at tick time (its later tick is a plain skip).
     assert second.tick(at(10)).outcome == "skipped"
     outcomes = [h["outcome"] for h in second.run_history()]
-    assert outcomes == ["checkpointed", "skipped"]
+    # A4: creation durable before publish, result its own event
+    assert outcomes == ["checkpointed", "anchor_retry", "skipped"]
 
 
 def test_unsigned_checkpoint_labelled(tmp_path):
@@ -691,7 +692,7 @@ def test_f6_state_cap_refuses_before_publish(tmp_path, monkeypatch):
     real_log = cadence_mod.EventLog
 
     def capped_log(path, **kwargs):
-        return real_log(path, max_entries=1, **kwargs)
+        return real_log(path, max_entries=2, **kwargs)
 
     monkeypatch.setattr(cadence_mod, "EventLog", capped_log)
     with pytest.raises(ValueError, match="state cap"):
@@ -812,56 +813,38 @@ def test_f10_config_options_refused_not_ignored(tmp_path):
         CadencePolicy(every_n_records=1, max_publishes_per_tick=0)
 
 
-def test_f11_lock_release_cannot_delete_successor(tmp_path):
+def test_a1_flock_holder_cannot_be_stolen_or_orphaned(tmp_path):
+    # A1/A2: kernel flock. A second holder is refused while the
+    # first holds, however stale the file content looks; release
+    # is fd close and cannot orphan a successor.
     lock_path = tmp_path / "state.jsonl.lock"
     first = _TickLock(lock_path, stale_seconds=600)
     assert first.acquire()
-    # Successor takes over the path (steal shape).
-    lock_path.write_text(canonical(
-        {"token": "successor", "pid": 1,
-         "acquired_at": at(0).isoformat()}))
+    second = _TickLock(lock_path, stale_seconds=600)
+    assert not second.acquire()  # paused holder keeps the lock
+    old = time.time() - 10_000
+    os.utime(lock_path, (old, old))  # stale mtime steals nothing
+    assert not second.acquire()
+    assert first.still_owned()
     first.release()
-    assert json.loads(lock_path.read_text())["token"] == \
-        "successor"
+    assert second.acquire()  # successor proceeds after release
+    assert second.still_owned()
+    second.release()
+    # Lock file persists by design (flock/unlink race); content
+    # is observability only.
+    assert lock_path.exists()
 
 
-def test_f11_lock_release_pause_seam(tmp_path, monkeypatch):
-    lock_path = tmp_path / "state.jsonl.lock"
-    first = _TickLock(lock_path, stale_seconds=600)
-    assert first.acquire()
-    real_rename = os.rename
-    swapped = []
-
-    def pausing_rename(src, dst):
-        if not swapped:
-            swapped.append(True)
-            # Pause window: successor replaces the lock before
-            # our release rename lands.
-            Path(src).write_text(canonical(
-                {"token": "successor", "pid": 1,
-                 "acquired_at": at(0).isoformat()}))
-        return real_rename(src, dst)
-
-    monkeypatch.setattr(os, "rename", pausing_rename)
-    first.release()
-    monkeypatch.undo()
-    assert json.loads(lock_path.read_text())["token"] == \
-        "successor"
-
-
-def test_f12_stale_unparseable_lock_stealable(tmp_path):
+def test_f12_corrupt_lock_content_does_not_block(tmp_path):
+    # A1/A2: lock content is not authority; an empty/garbage
+    # lock file with no flock holder never wedges ticks.
     write_receipts(tmp_path, 1)
     lock_path = tmp_path / "cadence-state.jsonl.lock"
-    lock_path.write_bytes(b"")  # crash during create
-    old = time.time() - 10_000
-    os.utime(lock_path, (old, old))
+    lock_path.write_bytes(b"garbage")
     r = runner(tmp_path, CadencePolicy(every_n_records=1),
                lock_stale_seconds=60)
     assert r.tick(at(0)).outcome == "checkpointed"
-    # A fresh corrupt lock still blocks (not stolen early).
-    lock_path.write_bytes(b"garbage")
-    assert r.tick(at(10)).outcome == "locked"
-    lock_path.unlink()
+    assert r.tick(at(10)).outcome == "skipped"
 
 
 def test_f13_future_tick_refused_and_skipped_cannot_poison(
@@ -988,17 +971,15 @@ def test_old_format_state_still_replays(tmp_path):
     assert provider.calls == [1]
 
 
-def test_f12_stale_parseable_lock_stolen_fresh_kept(tmp_path):
+def test_a2_lock_release_never_orphans_successor(tmp_path):
     lock_path = tmp_path / "state.jsonl.lock"
-    lock_path.write_text(canonical(
-        {"token": "dead", "pid": 1,
-         "acquired_at": at(0).isoformat()}))
-    fresh = _TickLock(lock_path, stale_seconds=600)
-    assert not fresh.acquire()
-    old = time.time() - 10_000
-    os.utime(lock_path, (old, old))
-    stealer = _TickLock(lock_path, stale_seconds=600)
-    assert stealer.acquire()
-    assert stealer.still_owned()
-    stealer.release()
-    assert not lock_path.exists()
+    first = _TickLock(lock_path, stale_seconds=600)
+    assert first.acquire()
+    first.release()
+    successor = _TickLock(lock_path, stale_seconds=600)
+    assert successor.acquire()
+    # A late second release from the old holder is a no-op and
+    # cannot touch the successor's lock.
+    first.release()
+    assert successor.still_owned()
+    successor.release()

@@ -86,6 +86,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -513,6 +514,14 @@ class SemanticMemory:
         self.path: Path | None = None
         self._records: list[dict] = []
         self.ledger = ReceiptLedger()
+        # Serialises writers on this instance (audit 741b33f
+        # B6): promote() holds it across assert+close+rollback
+        # so a concurrent assert_fact on the same object lands
+        # either wholly before or wholly after the promote,
+        # never inside its rollback window. RLock: gate/close
+        # seams re-entering on the same thread still work, and
+        # rollback preserves their records by excision.
+        self._lock = threading.RLock()
         if path is not None:
             if not isinstance(path, (str, Path)):
                 raise ValueError("memory store path must be str/Path")
@@ -568,10 +577,82 @@ class SemanticMemory:
                     hash=r["receipt"]["hash"])
             for r in records]
 
+    def _disk_records(self) -> list[dict] | None:
+        """Records currently on disk, or None when no file.
+        Malformed content raises: a whole-file rewrite must
+        never silently clobber state it cannot read (B6)."""
+        if self.path is None or not self.path.exists():
+            return None
+        raw = self.path.read_bytes()
+        if len(raw) > MAX_STORE_BYTES:
+            raise ValueError("memory store exceeds size cap")
+        records = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                records.append(strict_json(line))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ValueError(
+                    f"malformed memory record on disk: {exc}") \
+                    from exc
+        return records
+
+    def _refresh_from_disk(self) -> None:
+        """Incorporate records another instance/process landed
+        on the same store file before writing (B6): the save
+        path rewrites the whole file from in-memory records,
+        so writing from a stale snapshot would erase a
+        concurrent writer's fact. Disk extending memory is
+        reloaded (full replay); memory extending disk (a
+        prior save never landed) proceeds; genuinely diverged
+        histories refuse rather than clobber either side."""
+        if self.path is None:
+            return
+        self._guard_path()
+        disk = self._disk_records()
+        if disk is None or disk == self._records:
+            return
+        if len(disk) > len(self._records) \
+                and disk[:len(self._records)] == self._records:
+            self._replay(disk)
+            self._records = disk
+            self.ledger.receipts = [
+                Receipt(seq=r["receipt"]["seq"],
+                        claim_id=r["receipt"]["claim_id"],
+                        outcome=r["receipt"]["outcome"],
+                        verdict_hash=r["receipt"]["verdict_hash"],
+                        prev_hash=r["receipt"]["prev_hash"],
+                        recorded_at=r["receipt"]["recorded_at"],
+                        hash=r["receipt"]["hash"])
+                for r in disk]
+            return
+        if len(self._records) > len(disk) \
+                and self._records[:len(disk)] == disk:
+            return
+        raise ValueError(
+            "memory store on disk has diverged from this "
+            "instance's records; refusing to overwrite a "
+            "concurrent writer's facts -- reload the store "
+            "and retry")
+
     def _save(self) -> None:
         if self.path is None:
             return
         self._guard_path()
+        # Compare-and-swap guard (B6): if the file gained
+        # records this instance does not hold (a writer landed
+        # between refresh and save), rewriting from memory
+        # would erase them. Refuse; the caller rolls its own
+        # record back and a retry refreshes first.
+        disk = self._disk_records()
+        if disk is not None and disk != self._records and not (
+                len(disk) < len(self._records)
+                and self._records[:len(disk)] == disk):
+            raise ValueError(
+                "memory store changed on disk under this "
+                "instance; refusing to clobber concurrent "
+                "records -- retry so the store refreshes")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.parent.is_symlink():
             raise ValueError("refusing memory store under symlinked dir")
@@ -843,7 +924,26 @@ class SemanticMemory:
         """File a fact claim through the gate and record the outcome.
 
         The caller supplies the fact and its evidence, never a
-        verdict and never a confidence: both are derived here."""
+        verdict and never a confidence: both are derived here.
+        Serialised on this instance and refreshed from disk
+        first (B6), so a concurrent writer's landed fact is
+        incorporated, never erased by a stale whole-file
+        rewrite."""
+        with self._lock:
+            self._refresh_from_disk()
+            return self._assert_fact_locked(
+                subject, predicate, value, source=source,
+                evidence=evidence, evidence_data=evidence_data,
+                asserted_at=asserted_at, supersedes=supersedes,
+                reason=reason, **kwargs)
+
+    def _assert_fact_locked(self, subject, predicate, value, *,
+                            source, evidence=None,
+                            evidence_data=None,
+                            asserted_at: str | None = None,
+                            supersedes: str | None = None,
+                            reason: str | None = None,
+                            **kwargs) -> AssertResult:
         if kwargs:
             raise ValueError(
                 f"unexpected arguments {sorted(kwargs)}: verdicts and "

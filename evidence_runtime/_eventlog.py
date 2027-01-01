@@ -102,11 +102,55 @@ class EventLog:
             raise ValueError(f"{self.label} store exceeds size cap")
         _atomic_write(self.path, data)
 
+    def _disk_records(self) -> list[dict]:
+        """Records currently on disk (empty when no file yet)."""
+        if self.path is None or not self.path.exists():
+            return []
+        self._guard_path()
+        raw = self.path.read_bytes()
+        if len(raw) > self.max_store_bytes:
+            raise ValueError(f"{self.label} store exceeds size cap")
+        records = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                records.append(strict_json(line))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ValueError(
+                    f"malformed {self.label} record: {exc}") from exc
+        return records
+
+    def _rebase_onto_disk(self) -> None:
+        """Never clobber a concurrent writer (audit A1): if the
+        file grew past our in-memory snapshot with our records
+        as an exact prefix, adopt the disk records as the new
+        base before appending. A forked/diverged file fails
+        closed instead of being whole-file overwritten."""
+        if self.path is None:
+            return
+        disk = self._disk_records()
+        ours = [r.get("hash") for r in self.records]
+        theirs = [r.get("hash") for r in disk]
+        if theirs == ours:
+            return
+        if len(theirs) > len(ours) \
+                and theirs[:len(ours)] == ours:
+            self._replay(disk)
+            self.records = disk
+            return
+        raise ValueError(
+            f"{self.label} store changed on disk since load "
+            "(concurrent writer or fork); refusing to overwrite "
+            "it with a stale snapshot")
+
     def append_many(self, bodies: list[dict]) -> list[dict]:
         """Append events atomically: replay-validated as one batch
-        before anything is persisted; save failure rolls back."""
+        before anything is persisted; save failure rolls back.
+        Concurrent appends are rebased onto, never clobbered."""
         if not bodies:
             return []
+        self._rebase_onto_disk()
         if len(self.records) + len(bodies) > self.max_entries:
             raise ValueError(f"{self.label} store entry cap reached")
         new: list[dict] = []

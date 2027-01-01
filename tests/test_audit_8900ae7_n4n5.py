@@ -488,7 +488,7 @@ def test_n5_legacy_entry_preserved_through_merge(tmp_path):
     assert holder._clear_pending(
         1, tx_signature=rec1["tx_signature"]) is True
     state = json.loads(pending.read_text())
-    assert state["format"] == "super-zyel/anchor-pending v2"
+    assert state["format"] == "super-zyel/anchor-pending v3"
     assert set(state["entries"]) == {"2"}
     assert state["entries"]["2"]["submitted_at"] > 0
     assert oct(pending.stat().st_mode)[-3:] == "600"

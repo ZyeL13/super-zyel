@@ -1,0 +1,121 @@
+{
+  "experiment_id": "transfer-001",
+  "outcome": "pass",
+  "before": 0.07142857142857142,
+  "after": 1.0,
+  "n": 14,
+  "threshold": 0.8,
+  "adaptation_diff": {
+    "regions": [
+      {
+        "id": "domain-framing",
+        "source_bytes": 341,
+        "target_bytes": 1213
+      },
+      {
+        "id": "claim-types",
+        "source_bytes": 53,
+        "target_bytes": 106
+      },
+      {
+        "id": "evidence-kinds",
+        "source_bytes": 30,
+        "target_bytes": 102
+      }
+    ],
+    "total_target_adaptation_bytes": 1421,
+    "adaptation_fraction": 0.42634263426342633
+  },
+  "report": {
+    "skill_name": "evidence-first-bounty-reports",
+    "base_sha256": "8fbc26ecdadc6e56e57db80e90e141affa0bee881862eb6230e9abbccae61eec",
+    "proposed_sha256": "5570ec578c1b14b621e55433586dc61a73a35e16dd3e5554819af4653f06dc88",
+    "metric": "pass_rate",
+    "before": 0.07142857142857142,
+    "after": 1.0,
+    "higher_is_better": true,
+    "n": 14,
+    "runner": "trusted-eval-runner",
+    "runner_version": "1",
+    "suite_sha256": "c61888a488f302ea28094c04ab348aabde83008b14906c85171113dbc6151624",
+    "results": [
+      {
+        "id": "scope-before-testing",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "own-accounts-only",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "severity-rationale",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "affected-target",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "reproduction-steps",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "expected-vs-actual",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "demonstrated-impact",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "proof-of-concept",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "redact-secrets",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "duplicate-check",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "other-users-data",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "remediation",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "triage",
+        "before": false,
+        "after": true
+      },
+      {
+        "id": "no-payout-promise",
+        "before": true,
+        "after": true
+      }
+    ]
+  },
+  "claim_id": "transfer:transfer-001",
+  "verdict": "ACCEPTED",
+  "log_anchor": [
+    2,
+    "b5366c24d8e07a85ddf33653c95d2184a516e300da6753ece1c4bb7449d18739"
+  ],
+  "note": "verdict ACCEPTED means the result filing is accurate; the experiment outcome is the 'outcome' field, pass/fail/insufficient by the pre-declared threshold"
+}

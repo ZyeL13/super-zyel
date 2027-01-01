@@ -186,6 +186,25 @@ worth more than another agent framework. Until that experiment passes,
 super-zyel is exactly what the README says: an evidence-first runtime
 with a self-improvement loop — no more, and no less.
 
+**Status: first run done, outcome `pass`, with the limits stated.**
+`transfer.py` enforces the protocol (declared adaptation regions
+only, core byte-identical outside them, suite + threshold
+pre-registered in a hash-chained log before scoring, one scoring
+attempt per registration, outcome derived from the pre-declared
+threshold and filed as a `transfer_result` claim, negative results
+filed not suppressed). `experiments/transfer-001/` transferred the
+registered evidence-first-claims skill from software claims to
+bounty-report claims: 14-case target suite and threshold 0.8
+registered and committed before the adapted skill existed;
+pass_rate 0.0714 -> 1.0000, adaptation 42.6% of target bytes.
+That is one data point under deterministic text evals with a
+declared (not discovered) adaptation surface and a suite sharing
+an author with the adaptation -- evidence the protocol works and
+the skill structure carries across domains, not proof of general
+transfer, and not a cognitive core. The next honest step is a
+second experiment in a domain the first did not touch, ideally
+with a suite authored independently of the adaptation.
+
 ## Roadmap: from evidence runtime to verifiable autonomous system
 
 Agreed 2026-12-30 after cross-checking the phase model against the

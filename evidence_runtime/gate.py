@@ -21,6 +21,11 @@ never lowers the bar:
                          (plan-as-claims completion; see planning.py)
     forecast_outcome  -> at least one recognised evidence kind
                          (prediction resolution; see calibration.py)
+    transfer_result   -> eval_report
+                         (transfer experiment result filing; see
+                         transfer.py -- the claim is that the filed
+                         outcome/numbers are accurate, so an honest
+                         negative result is ACCEPTED as filed)
 
 Evidence CONTENT is schema-validated per kind, not just attached.
 Semantically empty evidence (``b"{}"``, ``b"pass"``, a failed test
@@ -85,6 +90,7 @@ CANONICAL_REQUIRED_EVIDENCE: dict[str, tuple[str, ...]] = {
     "fact_asserted": (),
     "plan_completed": ("plan_report",),
     "forecast_outcome": (),
+    "transfer_result": ("eval_report",),
 }
 
 # Claim types whose canonical bar is "at least one recognised

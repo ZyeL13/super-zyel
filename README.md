@@ -34,7 +34,7 @@ rented from the LLM. [ARCHITECTURE.md](ARCHITECTURE.md) maps each
 component with its honest status and the roadmap behind it.
 
 Everything below is implemented and covered by the test suite
-(710 tests passing, 1 live-devnet test skipped unless explicitly
+(730 tests passing, 1 live-devnet test skipped unless explicitly
 enabled). Where a mechanism has a known limit, the limit is stated
 next to the mechanism, not buried.
 
@@ -53,11 +53,12 @@ python3 -m evidence_runtime plan-demo        # plan-as-claims demo
 python3 -m evidence_runtime identity-demo    # cryptographic identity demo
 python3 -m evidence_runtime checkpoint-demo  # checkpoint + proof bundle demo
 python3 -m evidence_runtime cadence-demo     # checkpoint/anchor cadence demo (mock anchor)
+python3 -m evidence_runtime transfer-demo    # transfer experiment protocol demo
 python3 -m evidence_runtime anchor-demo      # anchor a checkpoint hash on Solana devnet (network)
 python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json
 python3 -m evidence_runtime verify-bundle <bundle.json> --fingerprint <fp>
 python3 -m evidence_runtime verify-bundle <bundle.json> --anchor-pubkey <base58>
-python3 -m pytest                            # 710 tests
+python3 -m pytest                            # 730 tests
 ```
 
 Exit codes are part of the contract, because automation will read
@@ -477,6 +478,47 @@ budget for. Growth counts records, not importance: a same-length
 rewrite waits for the time trigger, and checkpoint creation then
 refuses it against the previous checkpoint, as it should.
 
+## Transfer experiments: one capability, another domain
+
+`transfer.py` runs the experiment ARCHITECTURE.md closes with: take
+a capability proven in one domain, apply it unchanged in structure
+to a different domain, measure on an eval set not tuned on, file
+the result as a claim. The protocol is enforced, not aspirational:
+
+- **Core preservation.** The target skill may change only declared
+  adaptation regions (marker-delimited in the target; declared as
+  exact source substrings at registration when the source carries
+  no markers). Everything outside the markers must match the source
+  core byte-for-byte, in order, or scoring is refused. Adaptation
+  size is measured and capped by a pre-declared fraction.
+- **Pre-registration.** Source hash, core hash, adaptation surface,
+  target suite hash, threshold, and minimum n are appended to a
+  hash-chained log before any scoring. Scoring unregistered,
+  scoring twice under one registration, or scoring against a suite
+  changed after registration are all refused — the suite cannot be
+  tuned on the score without leaving the chain.
+- **Honest filing.** Scoring reuses the trusted eval runner
+  (source skill is "before", adapted skill is "after", per-case
+  results recorded, gate re-scores). The result is filed as a
+  `transfer_result` claim whose statement is the outcome and
+  numbers; outcome (`pass` / `fail` / `insufficient`) is derived
+  from the pre-declared threshold, never asserted. A failed
+  transfer files as outcome `fail` with an ACCEPTED filing verdict
+  (the numbers are accurate) — negative results are recorded, not
+  suppressed. `transfer-demo` shows exactly that shape.
+
+**First run** (`experiments/transfer-001/`): the registered
+`evidence-first-claims` skill (software claims) transferred to
+bounty-report claims. The 14-case target suite and threshold 0.8
+were registered and committed before the adapted skill was
+written. Result: pass_rate **0.0714 -> 1.0000** (n=14), outcome
+`pass`, adaptation 42.6% of target bytes, core byte-identical.
+Honest limits: deterministic text checks over skill content, not a
+behavioural eval; one experiment is one data point, not proof of
+general transfer; the adaptation surface is declared, not
+discovered; suite and adaptation share an author, so
+pre-registration proves no post-score tuning, not suite quality.
+
 ## Architecture at a glance
 
 | Component | Status | Where |
@@ -597,7 +639,7 @@ was archived or deleted and why, is in [MIGRATION.md](MIGRATION.md).
 ## Development
 
 ```bash
-python3 -m pytest        # 710 tests, 1 live-devnet test skipped
+python3 -m pytest        # 730 tests, 1 live-devnet test skipped
 ```
 
 Runtime code is standard-library only, Python 3.11+. The package is

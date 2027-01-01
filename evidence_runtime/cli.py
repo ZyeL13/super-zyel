@@ -11,6 +11,7 @@
     python3 -m evidence_runtime identity-demo # cryptographic identity loop
     python3 -m evidence_runtime checkpoint-demo # verifiable ledger loop
     python3 -m evidence_runtime cadence-demo  # checkpoint+anchor cadence loop (mock anchor)
+    python3 -m evidence_runtime transfer-demo # transfer experiment protocol loop
     python3 -m evidence_runtime anchor-demo [--key KEYFILE] [--rpc URL] [--airdrop] # Solana devnet anchor loop (network)
     python3 -m evidence_runtime verify-bundle <bundle.json> [--fingerprint FP] [--require-signed] [--previous CP.json] [--anchor-pubkey B58] [--anchor-genesis B58] [--anchor-cluster NAME] [--rpc URL]
     python3 -m evidence_runtime verify-cycle skills/cycles/IMP-REAL-001.json [--registry identities.jsonl]
@@ -43,6 +44,7 @@ from .ledger import ReceiptLedger
 from .calibration import CalibrationStore
 from .memory import SemanticMemory
 from .working_memory import WorkingMemory
+from .transfer import TransferError, TransferLog
 from .planning import Planner
 from .solana_anchor import (DEVNET_GENESIS_HASH, DEVNET_RPC,
                             MIN_ANCHOR_BALANCE_LAMPORTS,
@@ -857,6 +859,127 @@ def run_checkpoint_demo(out=print) -> int:
     return 0
 
 
+_TRANSFER_SOURCE = """# Demo claims skill
+<!-- transfer:adaptation:start id=domain -->
+Software claims: a claim is never a fact.
+<!-- transfer:adaptation:end id=domain -->
+Declare the evidence kinds before collecting them.
+Missing evidence is NEEDS_EVIDENCE, never ACCEPTED.
+Record the verdict in the hash-chained receipt ledger.
+Never let an LLM decide the verdict.
+"""
+_TRANSFER_SUITE = {"skill": "demo-target", "version": 1, "cases": [
+    {"id": "severity", "type": "contains", "pattern": "severity"},
+    {"id": "scope", "type": "contains", "pattern": "in scope"},
+    {"id": "repro", "type": "contains",
+     "pattern": "reproduction steps"},
+    {"id": "impact", "type": "contains",
+     "pattern": "demonstrated impact"},
+    {"id": "redact", "type": "contains", "pattern": "redact"},
+    {"id": "core-survives", "type": "contains",
+     "pattern": "NEEDS_EVIDENCE"},
+]}
+
+
+def run_transfer_demo(out=print) -> int:
+    """Transfer experiment protocol on scratch state: scoring
+    without pre-registration is refused, a one-byte core change
+    is refused, a suite swapped after registration is refused,
+    and an adapted skill that misses the target domain files an
+    honest FAIL outcome -- the filing verdict is ACCEPTED because
+    the numbers are accurate, the experiment outcome is fail."""
+    suite_bytes = json.dumps(_TRANSFER_SUITE).encode()
+    adapted = _TRANSFER_SOURCE.replace(
+        "Software claims: a claim is never a fact.",
+        "Bounty claims: a finding is never a fact.")
+    with tempfile.TemporaryDirectory() as tmp:
+        log = TransferLog(Path(tmp) / "transfer.jsonl")
+
+        # 1) No registration, no scoring. Ever.
+        try:
+            log.score("demo-001", actor="operator",
+                      source_content=_TRANSFER_SOURCE,
+                      target_content=adapted,
+                      target_suite_bytes=suite_bytes, scored_at=T0)
+            out("[1] ERROR: unregistered scoring was admitted")
+            return 1
+        except TransferError as exc:
+            out(f"[1] scoring without pre-registration refused: "
+                f"{exc}")
+
+        # 2) Pre-register: suite hash, threshold, surface frozen.
+        record = log.register(
+            "demo-001", actor="operator",
+            source_skill_name="demo-claims",
+            source_domain="software-claims",
+            target_skill_name="demo-target",
+            target_domain="bounty-report-claims",
+            source_content=_TRANSFER_SOURCE,
+            target_suite_bytes=suite_bytes,
+            threshold=0.8, min_n=5, registered_at=T0)
+        out(f"[2] pre-registered demo-001: suite "
+            f"{record['target_suite_sha256'][:16]}... "
+            f"n={record['suite_n']} threshold=0.8 "
+            f"core {record['core_sha256'][:16]}...")
+
+        # 3) One byte of core changed -> refused, not scored.
+        tampered = adapted.replace("NEEDS_EVIDENCE", "NEEDS_EVIDENCX")
+        try:
+            log.score("demo-001", actor="operator",
+                      source_content=_TRANSFER_SOURCE,
+                      target_content=tampered,
+                      target_suite_bytes=suite_bytes, scored_at=T0)
+            out("[3] ERROR: core tamper was scored")
+            return 1
+        except TransferError as exc:
+            out(f"[3] core change refused: {exc}")
+
+        # 4) Suite swapped after registration -> refused.
+        swapped = json.dumps(
+            {**_TRANSFER_SUITE, "cases": _TRANSFER_SUITE["cases"][:5]}
+        ).encode()
+        try:
+            log.score("demo-001", actor="operator",
+                      source_content=_TRANSFER_SOURCE,
+                      target_content=adapted,
+                      target_suite_bytes=swapped, scored_at=T0)
+            out("[4] ERROR: swapped suite was scored")
+            return 1
+        except TransferError as exc:
+            out(f"[4] suite changed after registration refused: "
+                f"{exc}")
+
+        # 5) The adapted skill barely adapts: honest FAIL filed.
+        result = log.score(
+            "demo-001", actor="operator",
+            source_content=_TRANSFER_SOURCE,
+            target_content=adapted,
+            target_suite_bytes=suite_bytes, scored_at=T0)
+        out(f"[5] scored: outcome={result.outcome} pass_rate "
+            f"{result.before:.2f} -> {result.after:.2f} "
+            f"(n={result.n}, threshold=0.8); filing verdict "
+            f"{result.verdict.outcome.value} (accurate filing, "
+            f"failed transfer -- both recorded)")
+        assert result.outcome == "fail"
+        assert result.verdict.outcome is Outcome.ACCEPTED
+
+        # 6) No second attempt under the same registration.
+        try:
+            log.score("demo-001", actor="operator",
+                      source_content=_TRANSFER_SOURCE,
+                      target_content=adapted,
+                      target_suite_bytes=suite_bytes, scored_at=T0)
+            out("[6] ERROR: second scoring was admitted")
+            return 1
+        except TransferError as exc:
+            out(f"[6] re-scoring after seeing the result refused: "
+                f"{exc}")
+        ok = log.verify_chain(anchor=log.anchor())
+        out(f"[7] experiment log chain valid: {ok} "
+            f"(anchor length={log.anchor()[0]})")
+        return 0 if ok else 1
+
+
 def run_cadence_demo(out=print) -> int:
     """Checkpoint+anchor cadence on scratch state with a mock
     anchor provider (no network, no funds): growth triggers, a
@@ -1303,6 +1426,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_checkpoint_demo()
     if argv == ["cadence-demo"]:
         return run_cadence_demo()
+    if argv == ["transfer-demo"]:
+        return run_transfer_demo()
     if argv and argv[0] == "anchor-demo":
         flags, ok = _parse_flags(
             argv[1:], {"--key", "--rpc"}, {"--airdrop"})
@@ -1346,7 +1471,7 @@ def main(argv: list[str] | None = None) -> int:
     print("usage: python3 -m evidence_runtime "
           "[demo|improve-demo|eval|memory-demo|working-demo|"
           "calibration-demo|plan-demo|"
-          "identity-demo|checkpoint-demo|cadence-demo|"
+          "identity-demo|checkpoint-demo|cadence-demo|transfer-demo|"
           "anchor-demo [--key KEYFILE] [--rpc URL] [--airdrop]|"
           "verify-cycle <path> [--registry identities.jsonl] "
           "[--genesis-fingerprint FP] [--anchor LEN:HEAD]|"
